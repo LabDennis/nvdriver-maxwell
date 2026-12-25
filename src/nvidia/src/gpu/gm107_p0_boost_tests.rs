@@ -1124,3 +1124,38 @@ fn k2200_mid_transition_failure_rolls_back_and_preserves_entry_duty_on_retry() {
     assert_eq!(io.regs[&MUX], 0);
     assert_eq!(io.regs[&PWM_DUTY], BOOT_DUTY);
 }
+
+#[test]
+fn k2200_governor_slide_deep_idle_and_thermal_guard() {
+    let mut io = Io::default();
+    let saved = boost_gm107_k2200(
+        &mut io,
+        K2200_PCI_DEVICE,
+        K2200_SUBSYSTEM_ID,
+        Gm107BoardTarget::K2200_STOCK_P0,
+        |_| {},
+    )
+    .expect("boost");
+    slide_gm107_k2200_gpc(&mut io, 40, 0, |_| {}).expect("slide down");
+    assert_eq!((io.regs[&GPC_COEFF] >> 8) & 0xff, 40);
+    slide_gm107_k2200_gpc(&mut io, 44, 0, |_| {}).expect("slide up");
+    assert_eq!((io.regs[&GPC_COEFF] >> 8) & 0xff, 44);
+    restore_gm107_k2200(&mut io, saved, |_| {}).expect("restore");
+    enter_gm107_k2200_deep_idle(&mut io, K2200_MIN_IDLE_DUTY, true, |_| {}).expect("deep idle");
+    assert_eq!(io.regs[&GPC_DIVIDER], K2200_DEEP_IDLE_GPC_DIVIDER);
+    assert_eq!(io.regs[&PWM_DUTY], K2200_MIN_IDLE_DUTY);
+    leave_gm107_k2200_deep_idle(&mut io, BOOT_DUTY, |_| {}).expect("leave deep idle");
+    assert_eq!(io.regs[&GPC_DIVIDER], FALLBACK_DIVIDER);
+    assert_eq!(io.regs[&PWM_DUTY], BOOT_DUTY);
+
+    let mut g = Gm107ThermalGuard::new();
+    assert_eq!(g.update(74), Gm107ThermalTier::Full);
+    assert_eq!(g.update(75), Gm107ThermalTier::Warm);
+    assert_eq!(g.target_gpc_n(52), 48);
+    assert_eq!(g.update(72), Gm107ThermalTier::Warm);
+    assert_eq!(g.update(70), Gm107ThermalTier::Full);
+    assert_eq!(g.update(82), Gm107ThermalTier::Hot);
+    assert_eq!(g.target_gpc_n(52), 36);
+    assert_eq!(g.update(76), Gm107ThermalTier::Warm);
+    assert_eq!(g.update(69), Gm107ThermalTier::Full);
+}

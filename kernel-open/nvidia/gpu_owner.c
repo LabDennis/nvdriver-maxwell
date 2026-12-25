@@ -69,6 +69,11 @@ struct nv_rs_gpu_owner {
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
+    atomic_t active_clients;
+    atomic_t runtime_low_power;
+    atomic_t runtime_wake_req;
+    struct completion runtime_wake_done;
+    struct mutex runtime_wake_lock;
     int runtime_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
@@ -622,6 +627,34 @@ static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
 MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
+static unsigned int gm107_gpc_n = 0;
+module_param(gm107_gpc_n, uint, 0444);
+MODULE_PARM_DESC(gm107_gpc_n, "Opt-in GM107 (Quadro K2200) GPCPLL N multiplier override (0=disabled, 36..56)");
+u32 nv_rs_gm107_gpc_n(void) { return READ_ONCE(gm107_gpc_n); }
+static unsigned int gm107_vid_duty = 0;
+module_param(gm107_vid_duty, uint, 0444);
+MODULE_PARM_DESC(gm107_vid_duty, "Opt-in GM107 (Quadro K2200) THERM_VID1_PWM duty override (0=default 0x55, 0x38..0x5c)");
+u32 nv_rs_gm107_vid_duty(void) { return READ_ONCE(gm107_vid_duty); }
+static unsigned int gm107_dram_n2 = 0;
+module_param(gm107_dram_n2, uint, 0444);
+MODULE_PARM_DESC(gm107_dram_n2, "Opt-in GM107 (Quadro K2200) DRAMPLL N2 multiplier (0=disabled, 24..28 => 2505..2923 MHz)");
+u32 nv_rs_gm107_dram_n2(void) { return READ_ONCE(gm107_dram_n2); }
+static unsigned int gm107_ref_n1 = 0;
+module_param(gm107_ref_n1, uint, 0444);
+MODULE_PARM_DESC(gm107_ref_n1, "Opt-in GM107 (Quadro K2200) REFMPLL N1 multiplier (0=default 57, 54..58)");
+u32 nv_rs_gm107_ref_n1(void) { return READ_ONCE(gm107_ref_n1); }
+static bool gm107_boost = false;
+module_param(gm107_boost, bool, 0444);
+MODULE_PARM_DESC(gm107_boost, "Auto-enable GM107 (Quadro K2200) Stock-P0 boost & dynamic P8/P0 idle governor (default 0=untouched)");
+bool nv_rs_gm107_boost(void) { return READ_ONCE(gm107_boost); }
+static unsigned int gm107_idle_duty = 0;
+module_param(gm107_idle_duty, uint, 0644);
+MODULE_PARM_DESC(gm107_idle_duty, "Optional GM107 (Quadro K2200) deep-idle PWM duty (0=keep boot duty, 0x28..0x3a)");
+u32 nv_rs_gm107_idle_duty(void) { return READ_ONCE(gm107_idle_duty); }
+static bool gm107_idle_135mhz = false;
+module_param(gm107_idle_135mhz, bool, 0644);
+MODULE_PARM_DESC(gm107_idle_135mhz, "Opt-in GM107 (Quadro K2200) 135 MHz GPC bypass clock floor during P8 idle (default 0)");
+bool nv_rs_gm107_idle_135mhz(void) { return READ_ONCE(gm107_idle_135mhz); }
 static char force_pcie_gen_map[256] = "";
 module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
 MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 disables on that BDF, #168)");
@@ -1524,6 +1557,9 @@ static int runtime_kthread_fn(void *data)
     struct nv_rs_gpu_owner *owner = data;
     int err = nv_rs_gpu_first_open(&owner->key);
     int i;
+    atomic_set(&owner->runtime_low_power, 0);
+    atomic_set(&owner->runtime_wake_req, 0);
+    complete_all(&owner->runtime_wake_done);
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
         complete(&owner->runtime_ready);
@@ -1608,7 +1644,8 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
                                 atomic_read(&owner->runtime_gr_reset_state) == 1 ||
-                                READ_ONCE(owner->runtime_hshub_req),
+                                READ_ONCE(owner->runtime_hshub_req) ||
+                                atomic_read(&owner->runtime_wake_req) != 0,
                             msecs_to_jiffies(200));
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
@@ -1618,8 +1655,15 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         WRITE_ONCE(owner->runtime_hshub_req, false);
         return 3;
     }
+    if (!READ_ONCE(owner->runtime_stop_req) &&
+        atomic_xchg(&owner->runtime_wake_req, 0) != 0) {
+        return 4;
+    }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
+    atomic_set(&owner->runtime_low_power, 0);
+    atomic_set(&owner->runtime_wake_req, 0);
+    complete_all(&owner->runtime_wake_done);
     if (owner->runtime_pm_parked) {
         nv_rs_pci_power_get_noresume(pci);
         smp_store_release(&owner->runtime_pm_parked, false);
@@ -1636,6 +1680,8 @@ int nv_rs_runtime_park(struct nv_rs_pci *pci)
             nv_rs_runtime_gr_reset_complete(pci, -ENOSYS);
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
+        else if (ev == 4)
+            nv_rs_runtime_wake_complete(pci);
     }
     return ev;
 }
@@ -1750,6 +1796,70 @@ void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
     complete(&owner->runtime_gr_reset_done);
     atomic_set_release(&owner->runtime_gr_reset_state, 0);
     spin_unlock(&owner->runtime_gr_reset_spin);
+}
+
+void nv_rs_gpu_owner_client_open(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    atomic_inc(&owner->active_clients);
+    if (READ_ONCE(owner->runtime_started) &&
+        atomic_read(&owner->runtime_low_power) != 0) {
+        mutex_lock(&owner->runtime_wake_lock);
+        if (atomic_read(&owner->runtime_low_power) != 0 &&
+            !READ_ONCE(owner->runtime_stop_req)) {
+            unsigned long left;
+            reinit_completion(&owner->runtime_wake_done);
+            atomic_set(&owner->runtime_wake_req, 1);
+            smp_mb();
+            if (READ_ONCE(owner->runtime_stop_req) ||
+                atomic_read(&owner->runtime_low_power) == 0) {
+                atomic_set(&owner->runtime_wake_req, 0);
+                complete_all(&owner->runtime_wake_done);
+                mutex_unlock(&owner->runtime_wake_lock);
+                return;
+            }
+            wake_up_all(&owner->runtime_wq);
+            left = wait_for_completion_timeout(&owner->runtime_wake_done,
+                                               msecs_to_jiffies(500));
+            if (left == 0)
+                pr_warn("nvidia_rs: GM107 wake-to-P0 timed out after 500 ms\n");
+        }
+        mutex_unlock(&owner->runtime_wake_lock);
+    }
+}
+
+void nv_rs_gpu_owner_client_close(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    atomic_dec(&owner->active_clients);
+}
+
+u32 nv_rs_runtime_active_clients(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    int n;
+    if (!owner)
+        return 0;
+    n = atomic_read(&owner->active_clients);
+    return n > 0 ? (u32)n : 0;
+}
+
+void nv_rs_runtime_set_low_power(struct nv_rs_pci *pci, bool low_power)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    if (!owner)
+        return;
+    atomic_set(&owner->runtime_low_power, low_power ? 1 : 0);
+}
+
+void nv_rs_runtime_wake_complete(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    if (!owner)
+        return;
+    complete_all(&owner->runtime_wake_done);
 }
 
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
@@ -1887,6 +1997,9 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     reinit_completion(&owner->runtime_stopped);
     init_completion(&owner->runtime_gr_reset_done);
     init_completion(&owner->runtime_hshub_done);
+    reinit_completion(&owner->runtime_wake_done);
+    atomic_set(&owner->runtime_low_power, 0);
+    atomic_set(&owner->runtime_wake_req, 0);
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
@@ -2254,8 +2367,13 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     init_waitqueue_head(&owner->diagnostic_wait);
     mutex_init(&owner->runtime_lock);
     mutex_init(&owner->runtime_gr_reset_lock);
+    mutex_init(&owner->runtime_wake_lock);
     spin_lock_init(&owner->runtime_gr_reset_spin);
     atomic_set(&owner->runtime_gr_reset_state, 0);
+    atomic_set(&owner->active_clients, 0);
+    atomic_set(&owner->runtime_low_power, 0);
+    atomic_set(&owner->runtime_wake_req, 0);
+    init_completion(&owner->runtime_wake_done);
     init_completion(&owner->runtime_stopped);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);

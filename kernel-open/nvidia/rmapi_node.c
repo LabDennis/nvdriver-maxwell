@@ -874,6 +874,7 @@ struct nv_rs_rmapi_file {
     struct nv_rs_pci_pm_hold pm_hold;
     unsigned long userd_pgoff;
     bool userd_file;
+    bool client_counted;
     u32 userd_gpu_id;
     u32 userd_block;
     /* One reference per successful RM map, protected by the USERD lock. */
@@ -11699,6 +11700,10 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
         result = nv_rs_rmapi_owner_pm_hold(owner, &context->pm_hold);
         if (!result && nv_rs_runtime_engines())
             result = nv_rs_gpu_owner_runtime_start(owner);
+        if (!result && nv_rs_runtime_engines()) {
+            nv_rs_gpu_owner_client_open(owner);
+            context->client_counted = true;
+        }
         nv_rs_rmapi_start_done(node);
         if (result)
             goto fail;
@@ -11710,8 +11715,13 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     else
         result = -ENODEV;
     context->generation = generation;
-    if (!result)
+    if (!result) {
         nv_rs_rmapi_read_attach_registers(node, gpu);
+    } else if (context->client_counted) {
+        if (nv_rs_rmapi_node_is_same(node, owner, generation))
+            nv_rs_gpu_owner_client_close(owner);
+        context->client_counted = false;
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (result)
         goto fail;
@@ -11759,8 +11769,13 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     nv_rs_rmapi_lock_acquire();
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
     if (context->gpu >= 0 &&
-        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
+        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)) {
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
+        if (context->client_counted && nv_rs_rmapi_gpu_nodes[context->gpu].owner) {
+            nv_rs_gpu_owner_client_close(nv_rs_rmapi_gpu_nodes[context->gpu].owner);
+            context->client_counted = false;
+        }
+    }
     /* The final file reference implies no VMA, but a revoker may still be zapping. */
     mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_userd_lock);

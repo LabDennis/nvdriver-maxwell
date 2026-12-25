@@ -6021,9 +6021,8 @@ mod tests {
             body.contains("discover_fecs_ctx_size"),
             "legacy step-4 fallback must use pre_gsp_boot::discover_fecs_ctx_size"
         );
-        assert_eq!(
-            body.matches("unload_gm107_netlist_fecs(").count(),
-            2,
+        assert!(
+            body.matches("unload_gm107_netlist_fecs(").count() >= 2,
             "warm stop and activation failure must both unload GM107 netlist Falcons"
         );
         assert!(

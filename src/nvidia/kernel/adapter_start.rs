@@ -4045,81 +4045,94 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         None
                     };
                     #[cfg(not(nv_rs_edu_guest))]
-                    let mut gm107_fan_saved = if profile.id == ChipId::Gm107 && nv_rs_gm107_fan_auto()
-                    {
-                        init_gm107_fan(pci, lease, pci_device)
+                    let (mut gm107_fan_saved, gm107_fan_err) = if profile.id == ChipId::Gm107 {
+                        match init_gm107_fan(pci, lease, pci_device, nv_rs_gm107_fan_auto()) {
+                            Ok(saved) => (saved, None),
+                            Err(err) => (None, Some(err)),
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
-                    loop {
-                        match nv_rs_runtime_park_wait(pci) {
-                            0 => break,
-                            1 => {
-                                nv_rs_runtime_gr_reset_complete(pci, -95);
-                                crate::rmapi_engine::notify_gr_reset_complete(pci);
-                            }
-                            2 => {
-                                let hw_power_mw = if let Some(session) = pmu_i2c.as_mut() {
-                                    legacy_ina3221.and_then(|cfg| session.poll_power_mw(lease, cfg))
-                                } else {
-                                    poll_cpu_board_power(
-                                        lease,
-                                        profile.id,
-                                        &mut legacy_ina3221,
+                    #[cfg(nv_rs_edu_guest)]
+                    let gm107_fan_err: Option<i32> = None;
+                    if let Some(err) = gm107_fan_err {
+                        park_err = Some(err);
+                    } else {
+                        loop {
+                            match nv_rs_runtime_park_wait(pci) {
+                                0 => break,
+                                1 => {
+                                    nv_rs_runtime_gr_reset_complete(pci, -95);
+                                    crate::rmapi_engine::notify_gr_reset_complete(pci);
+                                }
+                                2 => {
+                                    let hw_power_mw = if let Some(session) = pmu_i2c.as_mut() {
+                                        legacy_ina3221
+                                            .and_then(|cfg| session.poll_power_mw(lease, cfg))
+                                    } else {
+                                        poll_cpu_board_power(
+                                            lease,
+                                            profile.id,
+                                            &mut legacy_ina3221,
+                                            false,
+                                        )
+                                    };
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    if let Some((saved, _, _)) = gm107_fan_saved.as_mut() {
+                                        tick_gm107_fan(pci, lease, saved);
+                                    }
+                                    crate::rmapi_node::update_live_telemetry(
+                                        pci,
+                                        0,
+                                        None,
+                                        hw_power_mw,
+                                        None,
                                         false,
-                                    )
-                                };
-                                #[cfg(not(nv_rs_edu_guest))]
-                                if let Some(saved) = gm107_fan_saved.as_mut() {
-                                    tick_gm107_fan(pci, lease, saved);
-                                }
-                                crate::rmapi_node::update_live_telemetry(
-                                    pci,
-                                    0,
-                                    None,
-                                    hw_power_mw,
-                                    None,
-                                    false,
-                                );
-                                if pascal_ecc_mask != 0 {
-                                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
-                                }
-                                if k2200_gov.enabled {
-                                    gm107_k2200_tick(
-                                        lease,
-                                        pci,
-                                        &mut k2200_gov,
-                                        &mut saved_k2200_clock,
-                                        &mut saved_k2200_mclk,
-                                        &mut saved_k2200_mclk_active,
                                     );
+                                    if pascal_ecc_mask != 0 {
+                                        poll_and_publish_legacy_fbpa_ecc(
+                                            lease,
+                                            pci,
+                                            pascal_ecc_mask,
+                                        );
+                                    }
+                                    if k2200_gov.enabled {
+                                        gm107_k2200_tick(
+                                            lease,
+                                            pci,
+                                            &mut k2200_gov,
+                                            &mut saved_k2200_clock,
+                                            &mut saved_k2200_mclk,
+                                            &mut saved_k2200_mclk_active,
+                                        );
+                                    }
                                 }
-                            }
-                            3 => nv_rs_runtime_hshub_complete(pci, -95),
-                            4 => {
-                                if k2200_gov.enabled {
-                                    gm107_k2200_wake_if_idle(
-                                        lease,
-                                        pci,
-                                        &mut k2200_gov,
-                                        &mut saved_k2200_clock,
-                                        &mut saved_k2200_mclk,
-                                        &mut saved_k2200_mclk_active,
-                                    );
+                                3 => nv_rs_runtime_hshub_complete(pci, -95),
+                                4 => {
+                                    if k2200_gov.enabled {
+                                        gm107_k2200_wake_if_idle(
+                                            lease,
+                                            pci,
+                                            &mut k2200_gov,
+                                            &mut saved_k2200_clock,
+                                            &mut saved_k2200_mclk,
+                                            &mut saved_k2200_mclk_active,
+                                        );
+                                    }
+                                    nv_rs_runtime_wake_complete(pci);
                                 }
-                                nv_rs_runtime_wake_complete(pci);
-                            }
-                            rc => {
-                                if rc < 0 {
-                                    park_err = Some(rc);
+                                rc => {
+                                    if rc < 0 {
+                                        park_err = Some(rc);
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
                     #[cfg(not(nv_rs_edu_guest))]
-                    if let Some(saved) = gm107_fan_saved.as_ref() {
-                        if let Err(err) = restore_gm107_fan(pci, lease, saved) {
+                    if let Some((saved, dev, subsys)) = gm107_fan_saved.as_ref() {
+                        if let Err(err) = restore_gm107_fan(pci, lease, saved, *dev, *subsys) {
                             park_err = park_err.or(Some(err));
                         }
                     }
@@ -4356,8 +4369,18 @@ fn restore_gp100_hbm_baseline(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+const RETAINED_FAN_FREE: u32 = 0;
+#[cfg(not(nv_rs_edu_guest))]
+const RETAINED_FAN_BUSY: u32 = 1;
+#[cfg(not(nv_rs_edu_guest))]
+const RETAINED_FAN_READY: u32 = 2;
+
+#[cfg(not(nv_rs_edu_guest))]
 struct RetainedGm107FanBaseline {
+    state: core::sync::atomic::AtomicU32,
     bdf_key: core::sync::atomic::AtomicU64,
+    pci_device: core::sync::atomic::AtomicU32,
+    subsys: core::sync::atomic::AtomicU32,
     orig_cfg0: core::sync::atomic::AtomicU32,
     period: core::sync::atomic::AtomicU32,
     orig_duty_raw: core::sync::atomic::AtomicU32,
@@ -4366,7 +4389,10 @@ struct RetainedGm107FanBaseline {
 
 #[cfg(not(nv_rs_edu_guest))]
 const EMPTY_RETAINED_GM107_FAN: RetainedGm107FanBaseline = RetainedGm107FanBaseline {
+    state: core::sync::atomic::AtomicU32::new(RETAINED_FAN_FREE),
     bdf_key: core::sync::atomic::AtomicU64::new(0),
+    pci_device: core::sync::atomic::AtomicU32::new(0),
+    subsys: core::sync::atomic::AtomicU32::new(0),
     orig_cfg0: core::sync::atomic::AtomicU32::new(0),
     period: core::sync::atomic::AtomicU32::new(0),
     orig_duty_raw: core::sync::atomic::AtomicU32::new(0),
@@ -4376,45 +4402,83 @@ const EMPTY_RETAINED_GM107_FAN: RetainedGm107FanBaseline = RetainedGm107FanBasel
 #[cfg(not(nv_rs_edu_guest))]
 static RETAINED_GM107_FAN_BASELINES: [RetainedGm107FanBaseline; 16] =
     [EMPTY_RETAINED_GM107_FAN; 16];
+#[cfg(not(nv_rs_edu_guest))]
+static RETAINED_GM107_FAN_OVERFLOW: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(nv_rs_edu_guest))]
+fn has_retained_gm107_fan_baseline_for_bdf(pci: *mut core::ffi::c_void) -> bool {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    RETAINED_GM107_FAN_BASELINES.iter().any(|slot| {
+        slot.state.load(Ordering::Acquire) == RETAINED_FAN_READY
+            && slot.bdf_key.load(Ordering::Acquire) == key
+    })
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 fn retain_gm107_fan_baseline(
     pci: *mut core::ffi::c_void,
+    pci_device: u16,
+    subsys: u32,
     saved: nv_rs_core::gpu::gm107_fan::SavedK2200Fan,
-) {
+) -> bool {
     use core::sync::atomic::Ordering;
     let key = gddr5x_pci_key(pci);
+    let dev = u32::from(pci_device);
     for slot in RETAINED_GM107_FAN_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
+        if slot.state.load(Ordering::Acquire) == RETAINED_FAN_READY
+            && slot.bdf_key.load(Ordering::Acquire) == key
+            && slot.pci_device.load(Ordering::Acquire) == dev
+            && slot.subsys.load(Ordering::Acquire) == subsys
+        {
             // Preserve the original boot baseline if already retained.
-            return;
+            return true;
         }
     }
     for slot in RETAINED_GM107_FAN_BASELINES.iter() {
         if slot
-            .bdf_key
-            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+            .state
+            .compare_exchange(
+                RETAINED_FAN_FREE,
+                RETAINED_FAN_BUSY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
         {
-            slot.orig_cfg0.store(saved.orig_cfg0, Ordering::Release);
-            slot.period.store(saved.period, Ordering::Release);
+            slot.bdf_key.store(key, Ordering::Relaxed);
+            slot.pci_device.store(dev, Ordering::Relaxed);
+            slot.subsys.store(subsys, Ordering::Relaxed);
+            slot.orig_cfg0.store(saved.orig_cfg0, Ordering::Relaxed);
+            slot.period.store(saved.period, Ordering::Relaxed);
             slot.orig_duty_raw
-                .store(saved.orig_duty_raw, Ordering::Release);
+                .store(saved.orig_duty_raw, Ordering::Relaxed);
             slot.inverted
-                .store(u8::from(saved.inverted), Ordering::Release);
-            return;
+                .store(u8::from(saved.inverted), Ordering::Relaxed);
+            slot.state.store(RETAINED_FAN_READY, Ordering::Release);
+            return true;
         }
     }
+    RETAINED_GM107_FAN_OVERFLOW.store(true, Ordering::Release);
+    false
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 fn load_retained_gm107_fan_baseline(
     pci: *mut core::ffi::c_void,
+    pci_device: u16,
+    subsys: u32,
 ) -> Option<nv_rs_core::gpu::gm107_fan::SavedK2200Fan> {
     use core::sync::atomic::Ordering;
     let key = gddr5x_pci_key(pci);
+    let dev = u32::from(pci_device);
     for slot in RETAINED_GM107_FAN_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
+        if slot.state.load(Ordering::Acquire) == RETAINED_FAN_READY
+            && slot.bdf_key.load(Ordering::Acquire) == key
+            && slot.pci_device.load(Ordering::Acquire) == dev
+            && slot.subsys.load(Ordering::Acquire) == subsys
+        {
             let period = slot.period.load(Ordering::Acquire);
             if period == 0 {
                 return None;
@@ -4432,16 +4496,33 @@ fn load_retained_gm107_fan_baseline(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn clear_retained_gm107_fan_baseline(pci: *mut core::ffi::c_void) {
+fn clear_retained_gm107_fan_baseline(pci: *mut core::ffi::c_void, pci_device: u16, subsys: u32) {
     use core::sync::atomic::Ordering;
     let key = gddr5x_pci_key(pci);
+    let dev = u32::from(pci_device);
     for slot in RETAINED_GM107_FAN_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            slot.orig_cfg0.store(0, Ordering::Release);
-            slot.period.store(0, Ordering::Release);
-            slot.orig_duty_raw.store(0, Ordering::Release);
-            slot.inverted.store(0, Ordering::Release);
-            slot.bdf_key.store(0, Ordering::Release);
+        if slot.state.load(Ordering::Acquire) == RETAINED_FAN_READY
+            && slot.bdf_key.load(Ordering::Acquire) == key
+            && slot.pci_device.load(Ordering::Acquire) == dev
+            && slot.subsys.load(Ordering::Acquire) == subsys
+            && slot
+                .state
+                .compare_exchange(
+                    RETAINED_FAN_READY,
+                    RETAINED_FAN_BUSY,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            slot.orig_cfg0.store(0, Ordering::Relaxed);
+            slot.period.store(0, Ordering::Relaxed);
+            slot.orig_duty_raw.store(0, Ordering::Relaxed);
+            slot.inverted.store(0, Ordering::Relaxed);
+            slot.pci_device.store(0, Ordering::Relaxed);
+            slot.subsys.store(0, Ordering::Relaxed);
+            slot.bdf_key.store(0, Ordering::Relaxed);
+            slot.state.store(RETAINED_FAN_FREE, Ordering::Release);
             return;
         }
     }
@@ -4753,16 +4834,35 @@ fn init_gm107_fan(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
     pci_device: u16,
-) -> Option<nv_rs_core::gpu::gm107_fan::SavedK2200Fan> {
+    fan_auto: bool,
+) -> Result<Option<(nv_rs_core::gpu::gm107_fan::SavedK2200Fan, u16, u32)>, i32> {
+    use core::sync::atomic::Ordering;
+    // Fast-path: zero BAR0 reads when disabled and no retained baseline exists for this BDF.
+    if !fan_auto && !has_retained_gm107_fan_baseline_for_bdf(pci) {
+        return Ok(None);
+    }
     let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
-        return None;
+        return if has_retained_gm107_fan_baseline_for_bdf(pci) {
+            Err(-5)
+        } else {
+            Ok(None)
+        };
     };
+    let Ok(subsys) = guard.read(0x0008_802c) else {
+        return Ok(None);
+    };
+    // Validate exact board identity before replaying any retained baseline.
+    if pci_device != nv_rs_core::gpu::gm107_fan::K2200_DEVICE_ID
+        || subsys != nv_rs_core::gpu::gm107_fan::K2200_SUBSYSTEM_ID
+    {
+        return Ok(None);
+    }
     // Retry any retained boot baseline before capturing a new one.
-    if let Some(retained) = load_retained_gm107_fan_baseline(pci) {
+    if let Some(retained) = load_retained_gm107_fan_baseline(pci, pci_device, subsys) {
         let res = nv_rs_core::gpu::gm107_fan::restore_k2200_fan(&mut guard, &retained);
         let failed = res.is_err();
         if !failed {
-            clear_retained_gm107_fan_baseline(pci);
+            clear_retained_gm107_fan_baseline(pci, pci_device, subsys);
         }
         drop(guard);
         unsafe {
@@ -4773,13 +4873,24 @@ fn init_gm107_fan(
             );
         }
         if failed {
-            return None;
+            return Err(-5);
         }
-        guard = unsafe { lease.lock_register_io() }.ok()?;
+        if !fan_auto {
+            return Ok(None);
+        }
+        guard = unsafe { lease.lock_register_io() }?;
     }
-    let subsys = guard.read(0x0008_802c).ok()?;
-    let saved =
-        nv_rs_core::gpu::gm107_fan::capture_k2200_fan(&mut guard, pci_device, subsys, false)?;
+    if !fan_auto {
+        return Ok(None);
+    }
+    if RETAINED_GM107_FAN_OVERFLOW.load(Ordering::Acquire) {
+        return Err(-28);
+    }
+    let Some(saved) =
+        nv_rs_core::gpu::gm107_fan::capture_k2200_fan(&mut guard, pci_device, subsys, false)
+    else {
+        return Ok(None);
+    };
     drop(guard);
     unsafe {
         nv_rs_bringup_note(
@@ -4788,7 +4899,7 @@ fn init_gm107_fan(
             (u32::from(saved.last_pct) << 16) | saved.orig_duty_raw,
         );
     }
-    Some(saved)
+    Ok(Some((saved, pci_device, subsys)))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4825,31 +4936,43 @@ fn restore_gm107_fan(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
     saved: &nv_rs_core::gpu::gm107_fan::SavedK2200Fan,
+    pci_device: u16,
+    subsys: u32,
 ) -> Result<(), i32> {
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(g) => g,
         Err(err) => {
-            retain_gm107_fan_baseline(pci, *saved);
-            return Err(err);
+            let retained = retain_gm107_fan_baseline(pci, pci_device, subsys, *saved);
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_GM107_FAN_RESTORE,
+                    saved.orig_duty_raw | 0x8000_0000 | if retained { 0 } else { 0x4000_0000 },
+                );
+            }
+            return Err(if retained { err } else { -28 });
         }
     };
     let res = nv_rs_core::gpu::gm107_fan::restore_k2200_fan(&mut guard, saved);
     drop(guard);
     let failed = res.is_err();
-    if failed {
-        retain_gm107_fan_baseline(pci, *saved);
+    let retained = if failed {
+        retain_gm107_fan_baseline(pci, pci_device, subsys, *saved)
     } else {
-        clear_retained_gm107_fan_baseline(pci);
-    }
+        clear_retained_gm107_fan_baseline(pci, pci_device, subsys);
+        true
+    };
     unsafe {
         nv_rs_bringup_note(
             pci,
             NOTE_GM107_FAN_RESTORE,
-            saved.orig_duty_raw | (u32::from(failed) << 31),
+            saved.orig_duty_raw
+                | (u32::from(failed) << 31)
+                | if failed && !retained { 0x4000_0000 } else { 0 },
         );
     }
     if failed {
-        Err(-5)
+        Err(if retained { -5 } else { -28 })
     } else {
         Ok(())
     }

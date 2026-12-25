@@ -623,7 +623,7 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
             gpu_id, stage, a, b, c);
 }
-static unsigned int force_pcie_gen = 0;
+static unsigned int force_pcie_gen = 3;
 module_param(force_pcie_gen, uint, 0644);
 MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
@@ -643,9 +643,9 @@ static unsigned int gm107_ref_n1 = 0;
 module_param(gm107_ref_n1, uint, 0444);
 MODULE_PARM_DESC(gm107_ref_n1, "Opt-in GM107 (Quadro K2200) REFMPLL N1 multiplier (0=default 57, 54..58)");
 u32 nv_rs_gm107_ref_n1(void) { return READ_ONCE(gm107_ref_n1); }
-static bool gm107_boost = false;
+static bool gm107_boost = true;
 module_param(gm107_boost, bool, 0444);
-MODULE_PARM_DESC(gm107_boost, "Auto-enable GM107 (Quadro K2200) Stock-P0 boost & dynamic P8/P0 idle governor (default 0=untouched)");
+MODULE_PARM_DESC(gm107_boost, "Auto-enable GM107 (Quadro K2200) Stock-P0 boost & dynamic P8/P0 idle governor (default 1 on k2200-maxwell)");
 bool nv_rs_gm107_boost(void) { return READ_ONCE(gm107_boost); }
 static unsigned int gm107_idle_duty = 0;
 module_param(gm107_idle_duty, uint, 0644);

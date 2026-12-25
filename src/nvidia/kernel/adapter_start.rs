@@ -48,6 +48,40 @@ unsafe extern "C" {
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_gpc_n() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_vid_duty() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_dram_n2() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_ref_n1() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_boost() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_idle_duty() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_idle_135mhz() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_idle_pstate() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_idle_pstate_delay_s() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_active_clients(pci: *mut core::ffi::c_void) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_set_low_power(pci: *mut core::ffi::c_void, low_power: bool);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_wake_complete(pci: *mut core::ffi::c_void);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_update_power_telemetry(
+        gpu_id: u32,
+        idle_mode: u8,
+        transitions: u64,
+        idle_secs: u64,
+        power_cap_mw: u32,
+    );
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -3691,6 +3725,100 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut saved_k2200_clock: Option<nv_rs_core::gpu::gm107_p0_boost::SavedK2200Clock> = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut saved_k2200_mclk = core::mem::MaybeUninit::<nv_rs_core::gpu::gm107_mclk_boost::SavedK2200Mclk>::uninit();
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut saved_k2200_mclk_active = false;
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut k2200_gov = Gm107K2200Gov::disabled();
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && profile.id == ChipId::Gm107
+        && pci_device == nv_rs_core::gpu::gm107_p0_boost::K2200_PCI_DEVICE
+        && guard.read(0x0008_802c).unwrap_or(0)
+            == nv_rs_core::gpu::gm107_p0_boost::K2200_SUBSYSTEM_ID
+    {
+        let pci_subsystem_id = nv_rs_core::gpu::gm107_p0_boost::K2200_SUBSYSTEM_ID;
+        let auto_boost = unsafe { nv_rs_gm107_boost() };
+        let raw_gpc_n = unsafe { nv_rs_gm107_gpc_n() };
+        let raw_dram_n2 = unsafe { nv_rs_gm107_dram_n2() };
+        let raw_duty = unsafe { nv_rs_gm107_vid_duty() };
+        let raw_ref_n1 = unsafe { nv_rs_gm107_ref_n1() };
+        let gpc_n = if raw_gpc_n != 0 {
+            raw_gpc_n
+        } else if auto_boost {
+            nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget::K2200_STOCK_P0.gpc_n
+        } else {
+            0
+        };
+        let dram_n2 = if raw_dram_n2 != 0 {
+            raw_dram_n2
+        } else if auto_boost {
+            u32::from(nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget::STOCK_P0.dram_n2)
+        } else {
+            0
+        };
+        let duty = if raw_duty != 0 {
+            raw_duty
+        } else {
+            nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget::K2200_STOCK_P0.pwm_duty
+        };
+        let ref_n1 = if raw_ref_n1 != 0 {
+            raw_ref_n1
+        } else {
+            u32::from(nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget::STOCK_P0.ref_n1)
+        };
+        let sdm = if gpc_n == 39 { 0x0du8 } else { 0x00u8 };
+        let core_target = nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget {
+            pwm_duty: duty,
+            gpc_n,
+            gpc_sdm: sdm,
+            xbar_coeff: 0x0001_4a1d,
+            sys_coeff: 0x0001_481f,
+        };
+        let mclk_target = nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget {
+            ref_n1: ref_n1.min(u8::MAX as u32) as u8,
+            dram_n2: dram_n2.min(u8::MAX as u32) as u8,
+        };
+        if gpc_n != 0 {
+            saved_k2200_clock = gm107_k2200_boost_core(pci, &mut guard, pci_device, pci_subsystem_id, core_target);
+        }
+        if dram_n2 != 0 {
+            match gm107_k2200_boost_mclk(
+                pci,
+                &mut guard,
+                pci_device,
+                pci_subsystem_id,
+                mclk_target,
+                &mut saved_k2200_mclk,
+            ) {
+                Ok(()) => {
+                    saved_k2200_mclk_active = true;
+                }
+                Err(()) => {
+                    if let Some(saved) = saved_k2200_clock.take() {
+                        gm107_k2200_restore_core(pci, &mut guard, saved);
+                    }
+                    drop(guard);
+                    let _ = unload_gm107_netlist_fecs(lease, pci, gm107_netlist_booted, true);
+                    return Err(-5);
+                }
+            }
+        }
+        if let Some(saved) = saved_k2200_clock.as_ref() {
+            k2200_gov = Gm107K2200Gov::active(
+                unsafe { nv_rs_pci_gpu_id(pci) },
+                pci_device,
+                pci_subsystem_id,
+                core_target,
+                mclk_target,
+                saved.entry_duty(),
+                saved_k2200_mclk_active,
+            );
+        }
+    }
     drop(guard);
 
     #[cfg(nv_rs_edu_guest)]
@@ -3726,6 +3854,27 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 {
                     restore_retained_memory_baselines(lease, pci, &mut guard);
                     mask_pascal_fault_intr(&mut guard);
+                }
+                if saved_k2200_mclk_active {
+                    if let Ok(mut g) = lease.lock_register_io() {
+                        let rc = nv_rs_core::gpu::gm107_mclk_boost::restore_gm107_k2200_mclk(
+                            &mut McRegisters(&mut g),
+                            saved_k2200_mclk.assume_init_ref(),
+                            |us| nv_rs_os_busy_us(us),
+                        );
+                        let tag = match rc { Ok(()) => 0, Err(e) => e.to_note_tag() };
+                        nv_rs_bringup_note(pci, 0x4c47_00d3, tag);
+                    }
+                }
+                if let Some(saved) = saved_k2200_clock.take() {
+                    if let Ok(mut g) = lease.lock_register_io() {
+                        let rc = nv_rs_core::gpu::gm107_p0_boost::restore_gm107_k2200(
+                            &mut McRegisters(&mut g),
+                            saved,
+                            |us| nv_rs_os_busy_us(us),
+                        );
+                        nv_rs_bringup_note(pci, 0x4c47_00c8, if rc.is_ok() { 0 } else { 1 });
+                    }
                 }
                 // The activation error is the one to return; an unload that failed or was skipped is
                 // in the log.
@@ -3802,6 +3951,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if pascal_ecc_mask != 0 {
                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                 }
+                if k2200_gov.enabled {
+                    crate::rmapi_node::set_live_clock_state(k2200_gov.gpu_id, false, 0);
+                    nv_rs_rmapi_update_power_telemetry(k2200_gov.gpu_id, 0, 0, 0, 0);
+                }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
                 if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
@@ -3830,8 +3983,31 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             if pascal_ecc_mask != 0 {
                                 poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                             }
+                            if k2200_gov.enabled {
+                                gm107_k2200_tick(
+                                    lease,
+                                    pci,
+                                    &mut k2200_gov,
+                                    &mut saved_k2200_clock,
+                                    &mut saved_k2200_mclk,
+                                    &mut saved_k2200_mclk_active,
+                                );
+                            }
                         }
                         3 => nv_rs_runtime_hshub_complete(pci, -95),
+                        4 => {
+                            if k2200_gov.enabled {
+                                gm107_k2200_wake_if_idle(
+                                    lease,
+                                    pci,
+                                    &mut k2200_gov,
+                                    &mut saved_k2200_clock,
+                                    &mut saved_k2200_mclk,
+                                    &mut saved_k2200_mclk_active,
+                                );
+                            }
+                            nv_rs_runtime_wake_complete(pci);
+                        }
                         rc => {
                             if rc < 0 {
                                 park_err = Some(rc);
@@ -3890,6 +4066,34 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
+            nv_rs_runtime_set_low_power(pci, false);
+            nv_rs_runtime_wake_complete(pci);
+            if k2200_gov.enabled && !k2200_gov.is_p0 {
+                if k2200_gov.deep_idle {
+                    if let Ok(mut g) = lease.lock_register_io() {
+                        let rc = nv_rs_core::gpu::gm107_p0_boost::leave_gm107_k2200_deep_idle(
+                            &mut McRegisters(&mut g),
+                            k2200_gov.entry_duty,
+                            |us| nv_rs_os_busy_us(us),
+                        );
+                        nv_rs_bringup_note(pci, 0x4c47_00c8, if rc.is_ok() { 0 } else { 1 });
+                    }
+
+                } else {
+                    nv_rs_bringup_note(pci, 0x4c47_00c8, 0);
+                }
+            } else {
+                if saved_k2200_mclk_active {
+                    if let Ok(mut g) = lease.lock_register_io() {
+                        gm107_k2200_restore_mclk(pci, &mut g, saved_k2200_mclk.assume_init_ref());
+                    }
+                }
+                if let Some(saved) = saved_k2200_clock.take() {
+                    if let Ok(mut g) = lease.lock_register_io() {
+                        gm107_k2200_restore_core(pci, &mut g, saved);
+                    }
+                }
+            }
             // Only reset PGRAPH to unload the netlist Falcons after RMAPI confirms engines
             // retired; otherwise leave active work undisturbed as master does.
             if let Err(err) =
@@ -5387,5 +5591,427 @@ mod pm_verify_tests {
             Ok(())
         );
         assert!(lease.pending_legacy_pcie_restore().unwrap().is_empty());
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm107K2200Gov {
+    enabled: bool,
+    gpu_id: u32,
+    pci_device: u16,
+    subsystem_id: u32,
+    core_target: nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget,
+    mclk_target: nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget,
+    entry_duty: u32,
+    want_mclk: bool,
+    is_p0: bool,
+    deep_idle: bool,
+    idle_ticks: u32,
+    total_idle_ticks: u64,
+    transitions: u64,
+    applied_gpc_n: u32,
+    thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Gm107K2200Gov {
+    const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            gpu_id: 0,
+            pci_device: 0,
+            subsystem_id: 0,
+            core_target: nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget::K2200_STOCK_P0,
+            mclk_target: nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget::STOCK_P0,
+            entry_duty: 0x3a,
+            want_mclk: false,
+            is_p0: false,
+            deep_idle: false,
+            idle_ticks: 0,
+            total_idle_ticks: 0,
+            transitions: 0,
+            applied_gpc_n: 0,
+            thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new(),
+        }
+    }
+
+    const fn active(
+        gpu_id: u32,
+        pci_device: u16,
+        subsystem_id: u32,
+        core_target: nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget,
+        mclk_target: nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget,
+        entry_duty: u32,
+        want_mclk: bool,
+    ) -> Self {
+        Self {
+            enabled: true,
+            gpu_id,
+            pci_device,
+            subsystem_id,
+            core_target,
+            mclk_target,
+            entry_duty,
+            want_mclk,
+            is_p0: true,
+            deep_idle: false,
+            idle_ticks: 0,
+            total_idle_ticks: 0,
+            transitions: 0,
+            applied_gpc_n: core_target.gpc_n,
+            thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new(),
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_k2200_boost_core(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    pci_device: u16,
+    subsystem_id: u32,
+    target: nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget,
+) -> Option<nv_rs_core::gpu::gm107_p0_boost::SavedK2200Clock> {
+    match nv_rs_core::gpu::gm107_p0_boost::boost_gm107_k2200(
+        &mut McRegisters(guard),
+        pci_device,
+        subsystem_id,
+        target,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    ) {
+        Ok(saved) => {
+            let clk = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|reg| {
+                guard.read(reg).ok()
+            });
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_00c4, clk.gpc_khz.unwrap_or(0));
+                nv_rs_bringup_note(pci, 0x4c47_00c5, clk.xbar_khz.unwrap_or(0));
+                nv_rs_bringup_note(pci, 0x4c47_00c6, clk.sys_khz.unwrap_or(0));
+                nv_rs_bringup_note(pci, 0x4c47_00c7, 0);
+            }
+            Some(saved)
+        }
+        Err(nv_rs_core::gpu::gm107_p0_boost::K2200BoostError::Preflight(e)) => {
+            let tag = match e {
+                nv_rs_core::gpu::gm107_p0_boost::ClockError::UnsupportedBoard => 0x1001,
+                nv_rs_core::gpu::gm107_p0_boost::ClockError::Register { offset, .. } => 0x2000_0000 | offset,
+                nv_rs_core::gpu::gm107_p0_boost::ClockError::Readback { offset, .. } => 0x3000_0000 | offset,
+                nv_rs_core::gpu::gm107_p0_boost::ClockError::Timeout { offset } => 0x4000_0000 | offset,
+            };
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00c7, tag) };
+            None
+        }
+        Err(nv_rs_core::gpu::gm107_p0_boost::K2200BoostError::Transition { cause, .. }) => {
+            let tag = match cause {
+                nv_rs_core::gpu::gm107_p0_boost::ClockError::UnsupportedBoard => 0x5001,
+                nv_rs_core::gpu::gm107_p0_boost::ClockError::Register { offset, .. } => 0x6000_0000 | offset,
+                nv_rs_core::gpu::gm107_p0_boost::ClockError::Readback { offset, .. } => 0x7000_0000 | offset,
+                nv_rs_core::gpu::gm107_p0_boost::ClockError::Timeout { offset } => 0x8000_0000 | offset,
+            };
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00c7, tag) };
+            None
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_k2200_boost_mclk(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    pci_device: u16,
+    subsystem_id: u32,
+    target: nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget,
+    saved_slot: &mut core::mem::MaybeUninit<nv_rs_core::gpu::gm107_mclk_boost::SavedK2200Mclk>,
+) -> Result<(), ()> {
+    let saved_ref = unsafe {
+        let p = saved_slot.as_mut_ptr() as *mut u8;
+        let mut i = 0;
+        while i < core::mem::size_of::<nv_rs_core::gpu::gm107_mclk_boost::SavedK2200Mclk>() {
+            p.add(i).write_volatile(0);
+            i += 1;
+        }
+        saved_slot.assume_init_mut()
+    };
+    match nv_rs_core::gpu::gm107_mclk_boost::boost_gm107_k2200_mclk(
+        &mut McRegisters(guard),
+        pci_device,
+        subsystem_id,
+        target,
+        saved_ref,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    ) {
+        Ok(()) => {
+            let live = nv_rs_core::gpu::gm107_clock::live_mclk_state(|r| guard.read(r).ok());
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    0x4c47_00d0,
+                    if saved_slot.assume_init_ref().fb_pause_acked { 1 } else { 0 },
+                );
+                nv_rs_bringup_note(pci, 0x4c47_00d1, live.map_or(0, |st| st.mclk_khz));
+                nv_rs_bringup_note(pci, 0x4c47_00d2, 0);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00d2, e.to_note_tag()) };
+            Err(())
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_k2200_restore_mclk(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    saved: &nv_rs_core::gpu::gm107_mclk_boost::SavedK2200Mclk,
+) {
+    let rc = nv_rs_core::gpu::gm107_mclk_boost::restore_gm107_k2200_mclk(
+        &mut McRegisters(guard),
+        saved,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    let tag = match rc {
+        Ok(()) => 0,
+        Err(e) => e.to_note_tag(),
+    };
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_00d3, tag) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_k2200_restore_core(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    saved: nv_rs_core::gpu::gm107_p0_boost::SavedK2200Clock,
+) {
+    let rc = nv_rs_core::gpu::gm107_p0_boost::restore_gm107_k2200(
+        &mut McRegisters(guard),
+        saved,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_00c8, if rc.is_ok() { 0 } else { 1 }) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_k2200_wake_if_idle(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    gov: &mut Gm107K2200Gov,
+    saved_core: &mut Option<nv_rs_core::gpu::gm107_p0_boost::SavedK2200Clock>,
+    saved_mclk: &mut core::mem::MaybeUninit<nv_rs_core::gpu::gm107_mclk_boost::SavedK2200Mclk>,
+    saved_mclk_active: &mut bool,
+) {
+    if !gov.enabled || gov.is_p0 {
+        return;
+    }
+    let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00d5, 0xdead_0001) };
+        return;
+    };
+    if gov.deep_idle {
+        if nv_rs_core::gpu::gm107_p0_boost::leave_gm107_k2200_deep_idle(
+            &mut McRegisters(&mut g),
+            gov.entry_duty,
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        )
+        .is_err()
+        {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00d5, 0xdead_0002) };
+            return;
+        }
+        gov.deep_idle = false;
+    }
+    let Some(saved) = gm107_k2200_boost_core(pci, &mut g, gov.pci_device, gov.subsystem_id, gov.core_target) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00d5, 0xdead_0003) };
+        return;
+    };
+    *saved_core = Some(saved);
+    if gov.want_mclk {
+        if gm107_k2200_boost_mclk(pci, &mut g, gov.pci_device, gov.subsystem_id, gov.mclk_target, saved_mclk).is_ok()
+        {
+            *saved_mclk_active = true;
+        } else {
+            if let Some(s) = saved_core.take() {
+                gm107_k2200_restore_core(pci, &mut g, s);
+            }
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00d5, 0xdead_0004) };
+            return;
+        }
+    }
+    let gpc_khz = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|r| g.read(r).ok())
+        .gpc_khz
+        .unwrap_or(0);
+    drop(g);
+    gov.thermal = nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new();
+    gov.applied_gpc_n = gov.core_target.gpc_n;
+    gov.idle_ticks = 0;
+    gov.is_p0 = true;
+    gov.transitions = gov.transitions.saturating_add(1);
+    unsafe {
+        nv_rs_runtime_set_low_power(pci, false);
+        crate::rmapi_node::set_live_clock_state(gov.gpu_id, false, 0);
+        nv_rs_rmapi_update_power_telemetry(
+            gov.gpu_id,
+            0,
+            gov.transitions,
+            gov.total_idle_ticks / 5,
+            0,
+        );
+        nv_rs_bringup_note(pci, 0x4c47_00d5, gpc_khz);
+        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, false);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_k2200_tick(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    gov: &mut Gm107K2200Gov,
+    saved_core: &mut Option<nv_rs_core::gpu::gm107_p0_boost::SavedK2200Clock>,
+    saved_mclk: &mut core::mem::MaybeUninit<nv_rs_core::gpu::gm107_mclk_boost::SavedK2200Mclk>,
+    saved_mclk_active: &mut bool,
+) {
+    let active_clients = unsafe { nv_rs_runtime_active_clients(pci) };
+    if gov.is_p0 {
+        let idle_enabled = unsafe { nv_rs_idle_pstate() };
+        if idle_enabled && active_clients == 0 {
+            let busy = if let Ok(mut g) = unsafe { lease.lock_register_io() } {
+                nv_rs_core::gpu::thermal_power::gr_fallback_busy(
+                    g.read(0x00_0200).unwrap_or(0),
+                    g.read(0x40_9b00).unwrap_or(0),
+                    g.read(0x40_0700).unwrap_or(0),
+                    g.read(0x00_2640).unwrap_or(0),
+                )
+            } else {
+                true
+            };
+            if busy {
+                gov.idle_ticks = 0;
+                return;
+            }
+            gov.idle_ticks = gov.idle_ticks.saturating_add(1);
+            let delay_ticks = unsafe { nv_rs_idle_pstate_delay_s() }.max(1).saturating_mul(5);
+            if gov.idle_ticks < delay_ticks {
+                return;
+            }
+            let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+                return;
+            };
+            if unsafe { nv_rs_runtime_active_clients(pci) } != 0 {
+                gov.idle_ticks = 0;
+                return;
+            }
+            if *saved_mclk_active {
+                gm107_k2200_restore_mclk(pci, &mut g, unsafe { saved_mclk.assume_init_ref() });
+                *saved_mclk_active = false;
+            }
+            if let Some(saved) = saved_core.take() {
+                gm107_k2200_restore_core(pci, &mut g, saved);
+            }
+            let idle_duty = unsafe { nv_rs_gm107_idle_duty() };
+            let use_135 = unsafe { nv_rs_gm107_idle_135mhz() };
+            let valid_duty = (nv_rs_core::gpu::gm107_p0_boost::K2200_MIN_IDLE_DUTY
+                ..=nv_rs_core::gpu::gm107_p0_boost::K2200_MAX_DUTY)
+                .contains(&idle_duty);
+            if use_135 || valid_duty {
+                if nv_rs_core::gpu::gm107_p0_boost::enter_gm107_k2200_deep_idle(
+                    &mut McRegisters(&mut g),
+                    if valid_duty { idle_duty } else { 0 },
+                    use_135,
+                    |us| unsafe { nv_rs_os_busy_us(us) },
+                )
+                .is_ok()
+                {
+                    gov.deep_idle = true;
+                }
+            }
+            let gpc_khz = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|r| g.read(r).ok())
+                .gpc_khz
+                .unwrap_or(0);
+            drop(g);
+            gov.is_p0 = false;
+            gov.idle_ticks = 0;
+            gov.transitions = gov.transitions.saturating_add(1);
+            unsafe {
+                nv_rs_runtime_set_low_power(pci, true);
+                crate::rmapi_node::set_live_clock_state(gov.gpu_id, true, 0);
+                nv_rs_rmapi_update_power_telemetry(
+                    gov.gpu_id,
+                    1,
+                    gov.transitions,
+                    gov.total_idle_ticks / 5,
+                    0,
+                );
+                nv_rs_bringup_note(pci, 0x4c47_00d4, gpc_khz);
+                crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, false);
+            }
+            // Close the check-then-set race if a client opened during P0->P8 transition.
+            if unsafe { nv_rs_runtime_active_clients(pci) } != 0 {
+                gm107_k2200_wake_if_idle(lease, pci, gov, saved_core, saved_mclk, saved_mclk_active);
+                unsafe { nv_rs_runtime_wake_complete(pci) };
+            }
+            return;
+        }
+        gov.idle_ticks = 0;
+        // Thermal guard while active in P0.
+        let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+            return;
+        };
+        let Some(temp_c) = nv_rs_core::gpu::thermal_power::die_temperature_celsius(
+            Some(nv_rs_core::gpu::thermal_power::DieSensor::Single),
+            |r| g.read(r).unwrap_or(0),
+        ) else {
+            return;
+        };
+        gov.thermal.update(temp_c);
+        let want_n = gov.thermal.target_gpc_n(gov.core_target.gpc_n);
+        if want_n != gov.applied_gpc_n {
+            let sdm = if want_n == gov.core_target.gpc_n {
+                gov.core_target.gpc_sdm
+            } else {
+                0
+            };
+            if nv_rs_core::gpu::gm107_p0_boost::slide_gm107_k2200_gpc(
+                &mut McRegisters(&mut g),
+                want_n,
+                sdm,
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            )
+            .is_ok()
+            {
+                gov.applied_gpc_n = want_n;
+                let reasons = if gov.thermal.is_throttled() {
+                    nv_rs_core::gpu::thermal_power::CLOCK_REASON_SW_THERMAL
+                } else {
+                    0
+                };
+                crate::rmapi_node::set_live_clock_state(gov.gpu_id, false, reasons);
+                unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_00d6, ((temp_c.max(0) as u32) << 16) | want_n);
+                }
+            }
+        }
+    } else if active_clients != 0 {
+        gm107_k2200_wake_if_idle(lease, pci, gov, saved_core, saved_mclk, saved_mclk_active);
+        unsafe { nv_rs_runtime_wake_complete(pci) };
+    } else {
+        gov.total_idle_ticks = gov.total_idle_ticks.saturating_add(1);
+        if gov.total_idle_ticks % 5 == 0 {
+            unsafe {
+                nv_rs_rmapi_update_power_telemetry(
+                    gov.gpu_id,
+                    1,
+                    gov.transitions,
+                    gov.total_idle_ticks / 5,
+                    0,
+                );
+            }
+        }
     }
 }

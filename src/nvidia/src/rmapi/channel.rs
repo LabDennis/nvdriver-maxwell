@@ -3380,21 +3380,22 @@ impl<A: RmAlloc> Table<A> {
             if userd_memory == 0 {
                 if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                    let (base, userd) = if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
-                        match engine.pascal_userd_slot(request.gpu, id) {
-                            Ok(Some(slot)) => {
-                                pascal_bar1_userd = true;
-                                slot
+                    let (base, userd) =
+                        if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                            match engine.pascal_userd_slot(request.gpu, id) {
+                                Ok(Some(slot)) => {
+                                    pascal_bar1_userd = true;
+                                    slot
+                                }
+                                Ok(None) => (slot_off, slot_off),
+                                Err(error) => {
+                                    cleanup_rm_group(self, engine);
+                                    return error;
+                                }
                             }
-                            Ok(None) => (slot_off, slot_off),
-                            Err(error) => {
-                                cleanup_rm_group(self, engine);
-                                return error;
-                            }
-                        }
-                    } else {
-                        (slot_off, slot_off)
-                    };
+                        } else {
+                            (slot_off, slot_off)
+                        };
                     (base, userd, Aperture::Video, 0, 0, None)
                 } else {
                     cleanup_rm_group(self, engine);
@@ -3780,9 +3781,8 @@ impl<A: RmAlloc> Table<A> {
         } else {
             physical.space.space.limit
         };
-        let mut result = image::directory_words(base, va_limit, &mut |op| {
-            apply(engine, gpu, instance, op)
-        });
+        let mut result =
+            image::directory_words(base, va_limit, &mut |op| apply(engine, gpu, instance, op));
         if result == status::OK {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));

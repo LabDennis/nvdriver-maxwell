@@ -98,6 +98,8 @@ unsafe extern "C" {
     fn nv_rs_gm107_elcg() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_fan_auto() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_cg() -> u32;
     fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
     fn nv_rs_pci_bdf(
@@ -2390,6 +2392,12 @@ const NOTE_GM107_FAN_INIT: u32 = 0x4c47_00b0;
 const NOTE_GM107_FAN_SET: u32 = 0x4c47_00b1;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GM107_FAN_RESTORE: u32 = 0x4c47_00b2;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_CG_APPLIED: u32 = 0x4c47_00b8;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_CG_SKIPPED: u32 = 0x4c47_00b9;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_CG_RESTORE: u32 = 0x4c47_00ba;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -3459,6 +3467,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    let gm107_cg_mode = if profile.id == ChipId::Gm107 {
+        nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::from_param(unsafe { nv_rs_gm107_cg() })
+            .ok_or(-22)?
+    } else {
+        nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::Off
+    };
+
     let mut guard = unsafe { lease.lock_register_io() }?;
 
     // Opt-in cold POST of a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT
@@ -3992,6 +4008,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     None
                 };
                 #[cfg(not(nv_rs_edu_guest))]
+                let gm107_cg_saved = if profile.id == ChipId::Gm107 {
+                    apply_gm107_cg(pci, lease, gm107_cg_mode)
+                } else {
+                    None
+                };
+                #[cfg(not(nv_rs_edu_guest))]
                 let mut gm107_fan_saved = if profile.id == ChipId::Gm107 && nv_rs_gm107_fan_auto() {
                     init_gm107_fan(pci, lease, pci_device)
                 } else {
@@ -4061,6 +4083,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(saved) = gm107_fan_saved.as_ref() {
                     if let Err(err) = restore_gm107_fan(pci, lease, saved) {
+                        park_err = park_err.or(Some(err));
+                    }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some((saved, saved_len)) = gm107_cg_saved {
+                    if let Err(err) = restore_gm107_cg(pci, lease, saved, saved_len) {
                         park_err = park_err.or(Some(err));
                     }
                 }
@@ -4317,6 +4345,70 @@ fn restore_gm107_elcg(
     drop(guard);
     let note = writes | (u32::from(failed) << 31);
     unsafe { nv_rs_bringup_note(pci, NOTE_GM107_ELCG_RESTORE, note) };
+    if failed {
+        Err(-5)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gm107_cg(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    mode: nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode,
+) -> Option<(crate::kernel_vec::AutoKernelVec<(u32, u32)>, usize)> {
+    use nv_rs_core::gpu::gm107_clock_gating::{apply_gm107_cg, MAX_GM107_CG_REGS};
+
+    if !mode.writes_hardware() {
+        return None;
+    }
+    let mut saved = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+    if !saved.0.reserve(MAX_GM107_CG_REGS) {
+        return None;
+    }
+    for _ in 0..MAX_GM107_CG_REGS {
+        saved.0.push((0u32, 0u32))?;
+    }
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return None;
+    };
+    let summary = apply_gm107_cg(&mut guard, mode, saved.0.as_mut_slice());
+    drop(guard);
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GM107_CG_APPLIED,
+            (u32::from(summary.blcg_applied) << 16) | u32::from(summary.slcg_applied),
+        );
+        nv_rs_bringup_note(pci, NOTE_GM107_CG_SKIPPED, u32::from(summary.skipped));
+    }
+    Some((saved, summary.saved_len))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm107_cg(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    saved: crate::kernel_vec::AutoKernelVec<(u32, u32)>,
+    saved_len: usize,
+) -> Result<(), i32> {
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let keep = saved_len.min(saved.0.len());
+    let (restored, failed) = nv_rs_core::gpu::gm107_clock_gating::restore_gm107_cg(
+        &mut guard,
+        &saved.0.as_slice()[..keep],
+    );
+    drop(guard);
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GM107_CG_RESTORE,
+            restored | (u32::from(failed) << 31),
+        );
+    }
     if failed {
         Err(-5)
     } else {

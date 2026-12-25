@@ -86,6 +86,7 @@ pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gddr5x_timings;
 pub mod gm107_clock;
+pub mod gm107_clock_gating;
 pub mod gm107_fan;
 pub mod gm107_mclk_boost;
 pub mod gm107_p0_boost;

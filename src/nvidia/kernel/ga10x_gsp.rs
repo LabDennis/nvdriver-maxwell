@@ -5327,26 +5327,6 @@ impl Ga10xGsp {
                 nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
             }
         }
-        // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
-        {
-            let mut io = PciRegIo(self.pci, None);
-            if let Some((before, target, after)) =
-                crate::adapter_start::apply_opt_in_pcie_gen_override(
-                    self.pci,
-                    &mut io,
-                    nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
-                    sleep_us,
-                )
-            {
-                self.note(
-                    b"PCIe link speed override (before, target, after)\0",
-                    before as u64,
-                    target as u64,
-                    after as u64,
-                    0,
-                );
-            }
-        }
         // each branch sets launch_reached at its first step that can start firmware on a falcon
         if fsp::boots_through_cot(self.fw_family) {
             self.fsp_boot(meta_dma, false)?;

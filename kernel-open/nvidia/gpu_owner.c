@@ -850,7 +850,7 @@ static bool gm107_fan_auto = true;
 module_param(gm107_fan_auto, bool, 0444);
 MODULE_PARM_DESC(gm107_fan_auto, "Opt-in Quadro K2200 (10de:13ba/10de:1097) dynamic thermal fan curve over Maxwell PGC6_SCI_FAN 0x10eb10/0x10eb14 (default 0=off; restored on teardown)");
 bool nv_rs_gm107_fan_auto(void) { return gm107_fan_auto; }
-static unsigned int gm107_cg = 0;
+static unsigned int gm107_cg = 2;
 module_param(gm107_cg, uint, 0444);
 MODULE_PARM_DESC(gm107_cg, "Opt-in GM107 BLCG/SLCG clock gating from 580.178.04 _nv030416rm/_nv030721rm (0=off default, 1=BLCG only, 2=active-core BLCG+SLCG, 3=all powered; restored on teardown)");
 u32 nv_rs_gm107_cg(void) { return gm107_cg; }

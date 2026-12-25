@@ -3185,6 +3185,7 @@ fn prepare_gm107_netlist(
     .ok()?;
     pre_gsp_boot::extract_gm107_fecs_images(output).ok()?;
     // NVD-20: copy sw_bundle_init (4), sw_ctx (5), and sw_method_init (7) for R3 golden context.
+    #[cfg(not(nv_rs_edu_guest))]
     if let Ok(parsed) = nv_rs_core::gpu::gr_netlist::Netlist::parse(
         output,
         nv_rs_core::gpu::gr_netlist::Limits {
@@ -3232,6 +3233,7 @@ fn boot_gm107_netlist_fecs(
     let Ok(images) = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()) else {
         return Ok(None);
     };
+    #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     fn nvd20_r2(pci: *mut core::ffi::c_void, guard: &mut LockedGpuRegisters, netlist_bytes: &[u8]) {
         struct Nvd20Guard<'a>(&'a mut LockedGpuRegisters);
@@ -3270,6 +3272,7 @@ fn boot_gm107_netlist_fecs(
             &mut McRegisters(guard),
             &mut |us| unsafe { nv_rs_os_busy_us(us) },
         )?;
+        #[cfg(not(nv_rs_edu_guest))]
         nvd20_r2(pci, guard, netlist.bytes());
         pre_gsp_boot::load_and_start_gm107_fecs_gpccs(
             ChipId::Gm107,

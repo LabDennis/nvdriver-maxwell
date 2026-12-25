@@ -8119,6 +8119,21 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn maxwell_mmu(gpu_id: u32) -> Option<bool> {
+    // SAFETY: Caller (`uvm_node::SysmemPageTree::init` via `register_gpu_va_space`) already holds `nv_rs_rmapi_node_lock`.
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)?
+            .maxwell_big_page_128k()
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn maxwell_mmu(_gpu_id: u32) -> Option<bool> {
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_create_vas(
     gpu_id: u32,
 ) -> Result<Option<(u64, u64, u64)>, nv_rs_abi::NvStatus> {

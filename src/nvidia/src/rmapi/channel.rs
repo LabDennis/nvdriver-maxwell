@@ -627,6 +627,11 @@ pub trait Engine {
 
     /// Waits for any earlier pending `runlist_submit` on `(gpu, runlist)` to finish parsing so
     /// channel teardown never unbinds a channel still referenced by an in-flight runlist image.
+    /// True on Maxwell (MMU v1: 40-bit VA limit, no V2/64K PDB bits in RAMIN).
+    fn uses_mmu_v1(&mut self, _gpu: u32) -> bool {
+        false
+    }
+
     fn runlist_wait(&mut self, _gpu: u32, _runlist: u32) -> NvStatus {
         status::OK
     }
@@ -3375,7 +3380,7 @@ impl<A: RmAlloc> Table<A> {
             if userd_memory == 0 {
                 if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                    let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
+                    let (base, userd) = if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
                         match engine.pascal_userd_slot(request.gpu, id) {
                             Ok(Some(slot)) => {
                                 pascal_bar1_userd = true;
@@ -3708,10 +3713,15 @@ impl<A: RmAlloc> Table<A> {
         let gpu = physical.gpu;
         let instance = physical.instance;
         let replay = engine.services_replayable_faults(gpu);
-        let base = PdbWords::new(
-            &physical.directory,
-            physical.space.space.fault_capable && replay,
-        );
+        let mmu_v1 = engine.uses_mmu_v1(gpu);
+        let base = if mmu_v1 {
+            PdbWords::new_v1(&physical.directory)
+        } else {
+            PdbWords::new(
+                &physical.directory,
+                physical.space.space.fault_capable && replay,
+            )
+        };
         let mut roots = DynVec::new();
         if !roots.try_push((physical.directory.address, physical.directory.sysmem)) {
             return Err(status::NO_MEMORY);
@@ -3759,12 +3769,18 @@ impl<A: RmAlloc> Table<A> {
             if !roots.contains(&root) && !roots.try_push(root) {
                 return Err(status::NO_MEMORY);
             }
-            Ok(Some(PdbWords::new(
-                &directory,
-                space.fault_capable && replay,
-            )))
+            Ok(Some(if mmu_v1 {
+                PdbWords::new_v1(&directory)
+            } else {
+                PdbWords::new(&directory, space.fault_capable && replay)
+            }))
         };
-        let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
+        let va_limit = if mmu_v1 {
+            physical.space.space.limit.min((1u64 << 40) - 1)
+        } else {
+            physical.space.space.limit
+        };
+        let mut result = image::directory_words(base, va_limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
         if result == status::OK {

@@ -321,6 +321,9 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
                                     bool *coherent_out);
 void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent);
+int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev_ptr, u32 bytes, u64 *dma_out, void **cpu_out);
+void nv_rs_uvm_free_pt_bytes_for_dev(void *dev_ptr, u32 bytes, void *cpu_ptr, u64 dma_addr);
+void nv_rs_uvm_write64_sized(void *cpu_ptr, u32 bytes, u32 offset, u64 val);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u32 entries, u64 *dma_out,
@@ -628,6 +631,38 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
         return 0;
     }
     return nv_rs_uvm_alloc_pt_page(dma_out, cpu_out);
+}
+
+/* Maxwell (MMU v1) sized coherent page tables (64/128 KiB directory, 8 KiB big PT, 128/256 KiB small PT). */
+int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev_ptr, u32 bytes, u64 *dma_out, void **cpu_out)
+{
+    struct device *dev = dev_ptr;
+    dma_addr_t dma = 0;
+    void *cpu;
+
+    if (!dev || !dma_out || !cpu_out || bytes == 0 || (bytes & (PAGE_SIZE - 1)))
+        return -EINVAL;
+    cpu = dma_alloc_coherent(dev, bytes, &dma, GFP_KERNEL);
+    if (!cpu)
+        return -ENOMEM;
+    memset(cpu, 0, bytes);
+    *dma_out = (u64)dma;
+    *cpu_out = cpu;
+    return 0;
+}
+
+void nv_rs_uvm_free_pt_bytes_for_dev(void *dev_ptr, u32 bytes, void *cpu_ptr, u64 dma_addr)
+{
+    if (dev_ptr && cpu_ptr && bytes)
+        dma_free_coherent(dev_ptr, bytes, cpu_ptr, (dma_addr_t)dma_addr);
+}
+
+void nv_rs_uvm_write64_sized(void *cpu_ptr, u32 bytes, u32 offset, u64 val)
+{
+    if (cpu_ptr && bytes >= sizeof(u64) && offset <= bytes - sizeof(u64)) {
+        smp_wmb();
+        WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
+    }
 }
 
 void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,

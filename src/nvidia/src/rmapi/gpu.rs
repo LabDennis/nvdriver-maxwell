@@ -12334,6 +12334,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// 0x503c under a subdevice (`_nv059452rm`).
     fn third_party_p2p(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
+        if let Some(device) = self.device_above(object) {
+            if self
+                .gpus
+                .facts(device.gpu_id)
+                .is_some_and(|facts| matches!(facts.arch()[0], 0x110 | 0x120))
+            {
+                return status::NOT_SUPPORTED;
+            }
+        }
         let result = vaspace::p2p_type(params);
         if result != status::OK {
             return result;

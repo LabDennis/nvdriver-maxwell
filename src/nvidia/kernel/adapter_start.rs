@@ -2570,7 +2570,7 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    if !runtime || level == 0 || profile.id != ChipId::Gp100 {
+    if !runtime || level == 0 || (profile.id != ChipId::Gp100 && !profile.id.is_maxwell()) {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
     }
     let mut guard = unsafe { lease.lock_register_io()? };
@@ -3134,6 +3134,36 @@ fn prepare_gm107_netlist(
     )
     .ok()?;
     pre_gsp_boot::extract_gm107_fecs_images(output).ok()?;
+    // NVD-20: copy sw_bundle_init (4), sw_ctx (5), and sw_method_init (7) for R3 golden context.
+    if let Ok(parsed) = nv_rs_core::gpu::gr_netlist::Netlist::parse(
+        output,
+        nv_rs_core::gpu::gr_netlist::Limits {
+            max_bytes: bytes,
+            max_regions: 4096,
+        },
+    ) {
+        let dst = unsafe { &mut *core::ptr::addr_of_mut!(crate::rmapi_engine::NVD20_LISTS) };
+        let mut at = 0usize;
+        let mut out = [(0usize, 0usize); 3];
+        let mut ok = true;
+        for (i, id) in [4u32, 5, 7].iter().enumerate() {
+            let src = parsed.get(*id).map(|r| r.bytes).unwrap_or(&[]);
+            let l = src.len();
+            if l == 0 || at + l > crate::rmapi_engine::NVD20_LIST_BYTES {
+                ok = false;
+                break;
+            }
+            for (k, &b) in src.iter().enumerate() {
+                dst.buf[at + k] = b;
+            }
+            out[i] = (at, l);
+            at += l;
+        }
+        dst.bundle = out[0];
+        dst.ctx = out[1];
+        dst.method = out[2];
+        dst.ready = ok;
+    }
     drop(workspace);
     Some(Gm107NetlistStorage { storage, bytes })
 }
@@ -3152,15 +3182,52 @@ fn boot_gm107_netlist_fecs(
     let Ok(images) = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()) else {
         return Ok(None);
     };
-    let result = pre_gsp_boot::boot_gm107_fecs_gpccs(
-        ChipId::Gm107,
-        &images,
-        &mut McRegisters(guard),
-        &mut |us| {
-            // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
-            unsafe { nv_rs_os_busy_us(us) }
-        },
-    );
+    #[inline(never)]
+    fn nvd20_r2(pci: *mut core::ffi::c_void, guard: &mut LockedGpuRegisters, netlist_bytes: &[u8]) {
+        struct Nvd20Guard<'a>(&'a mut LockedGpuRegisters);
+        impl crate::rmapi_engine::Nvd20Io for Nvd20Guard<'_> {
+            fn rd(&mut self, addr: u32) -> u32 {
+                self.0.read(addr).unwrap_or(u32::MAX)
+            }
+            fn wr(&mut self, addr: u32, val: u32) {
+                let _ = self.0.write(addr, val);
+            }
+            fn udelay(&mut self, us: u32) {
+                unsafe { nv_rs_os_busy_us(us) }
+            }
+        }
+        let nonctx = nv_rs_core::gpu::gr_netlist::Netlist::parse(
+            netlist_bytes,
+            nv_rs_core::gpu::gr_netlist::Limits {
+                max_bytes: netlist_bytes.len(),
+                max_regions: 4096,
+            },
+        )
+        .ok()
+        .and_then(|p| p.get(6).map(|r| r.bytes))
+        .unwrap_or(&[]);
+        let mut io = Nvd20Guard(guard);
+        let topo = crate::rmapi_engine::nvd20_topology(&mut io);
+        let (pairs, idle) = crate::rmapi_engine::nvd20_gr_init(&mut io, &topo, nonctx);
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_00ef, pairs);
+            nv_rs_bringup_note(pci, 0x4c47_00ee, idle);
+        }
+    }
+    let result = (|| {
+        pre_gsp_boot::reset_gm107_gr_and_wait_scrub(
+            ChipId::Gm107,
+            &mut McRegisters(guard),
+            &mut |us| unsafe { nv_rs_os_busy_us(us) },
+        )?;
+        nvd20_r2(pci, guard, netlist.bytes());
+        pre_gsp_boot::load_and_start_gm107_fecs_gpccs(
+            ChipId::Gm107,
+            &images,
+            &mut McRegisters(guard),
+            &mut |us| unsafe { nv_rs_os_busy_us(us) },
+        )
+    })();
     let errno = |err| match err {
         Gm107FecsError::ScrubTimeout
         | Gm107FecsError::ReadyTimeout
@@ -3513,7 +3580,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // K1200, the Tesla M10, the GTX 850M and the Quadro M2000M.
         if runtime
             && profile.id == ChipId::Gm107
-            && matches!(pci_device, 0x1380 | 0x1391 | 0x13b0 | 0x13bc | 0x13bd)
+            && matches!(pci_device, 0x1380 | 0x1391 | 0x13b0 | 0x13ba | 0x13bc | 0x13bd)
         {
             mc_load::enable_gm107_copy_engines(&mut McRegisters(&mut guard))
                 .map_err(status_errno)?;

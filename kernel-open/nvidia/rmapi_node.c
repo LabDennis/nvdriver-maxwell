@@ -14730,9 +14730,14 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
         atomic_set(&node->rtd3_enabled, 0);
-        /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
-        node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
-                                (desc->boot0 >> 20 & 0x1ff) == 0x134;
+        /* GP100/GP104 and Maxwell (GM10x/GM20x) use a dedicated BAR1 root in the opt-in legacy runtime. */
+        {
+            u32 chip_arch = (desc->boot0 >> 20) & 0x1ff;
+            node->pascal_userd_gpu = chip_arch == 0x130 || chip_arch == 0x134 ||
+                                     chip_arch == 0x117 || chip_arch == 0x118 ||
+                                     chip_arch == 0x120 || chip_arch == 0x124 ||
+                                     chip_arch == 0x126;
+        }
         added_gsp_gpu = nv_rs_wb_ho_track_gpu_node_locked(node, desc->boot0);
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;

@@ -1086,6 +1086,600 @@ const fn global_buffer_size(size: Option<gr_global_buffers::Size>) -> u32 {
     }
 }
 
+// ---- GM107 graphics bring-up (NVD-20, adapted from SAFry76/nvdriver@61441dac) ----
+pub(crate) trait Nvd20Io {
+    fn rd(&mut self, addr: u32) -> u32;
+    fn wr(&mut self, addr: u32, val: u32);
+    fn udelay(&mut self, us: u32);
+    fn mask(&mut self, addr: u32, m: u32, v: u32) -> u32 {
+        let old = self.rd(addr);
+        self.wr(addr, (old & !m) | v);
+        old
+    }
+}
+
+pub(crate) const NVD20_GPC_MAX: usize = 8;
+pub(crate) const NVD20_PPC_NR: usize = 2;
+pub(crate) const NVD20_LIST_BYTES: usize = 0x8000;
+pub(crate) const NVD20_BUNDLE_SIZE: u32 = 0x3000;
+pub(crate) const NVD20_PAGEPOOL_SIZE: u64 = 0x8000;
+const NVD20_ATTRIB_NR_MAX: u32 = 0xff0;
+const NVD20_ATTRIB_NR: u32 = 0xaa0;
+const NVD20_ALPHA_NR_MAX: u32 = 0x1800;
+const NVD20_ALPHA_NR: u32 = 0x1000;
+
+const fn nvd20_gpc(g: u32, r: u32) -> u32 {
+    0x50_0000 + g * 0x8000 + r
+}
+const fn nvd20_tpc(g: u32, t: u32, r: u32) -> u32 {
+    0x50_4000 + g * 0x8000 + t * 0x800 + r
+}
+const fn nvd20_ppc(g: u32, p: u32, r: u32) -> u32 {
+    0x50_3000 + g * 0x8000 + p * 0x200 + r
+}
+const fn nvd20_rop(u: u32, r: u32) -> u32 {
+    0x41_0000 + u * 0x400 + r
+}
+
+pub(crate) struct Nvd20Lists {
+    pub buf: [u8; NVD20_LIST_BYTES],
+    pub bundle: (usize, usize),
+    pub ctx: (usize, usize),
+    pub method: (usize, usize),
+    pub ready: bool,
+}
+
+impl Nvd20Lists {
+    pub(crate) fn get(&self, r: (usize, usize)) -> &[u8] {
+        self.buf.get(r.0..r.0 + r.1).unwrap_or(&[])
+    }
+}
+
+struct Nvd20Engine<'a>(&'a LiveEngine);
+
+impl Nvd20Io for Nvd20Engine<'_> {
+    fn rd(&mut self, addr: u32) -> u32 {
+        self.0.rd32(u64::from(addr))
+    }
+    fn wr(&mut self, addr: u32, val: u32) {
+        self.0.wr32(u64::from(addr), val)
+    }
+    fn udelay(&mut self, us: u32) {
+        unsafe { nv_rs_os_busy_us(us) }
+    }
+}
+
+pub(crate) static mut NVD20_LISTS: Nvd20Lists = Nvd20Lists {
+    buf: [0; NVD20_LIST_BYTES],
+    bundle: (0, 0),
+    ctx: (0, 0),
+    method: (0, 0),
+    ready: false,
+};
+
+#[inline]
+fn nvd20_le32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Nvd20Topo {
+    pub gpc_nr: u32,
+    pub rop_nr: u32,
+    pub tpc_nr: [u32; NVD20_GPC_MAX],
+    pub tpc_total: u32,
+    pub tpc_max: u32,
+    pub ppc_tpc_mask: [[u32; NVD20_PPC_NR]; NVD20_GPC_MAX],
+    pub ppc_tpc_nr: [[u32; NVD20_PPC_NR]; NVD20_GPC_MAX],
+    pub ppc_mask: [u32; NVD20_GPC_MAX],
+    pub tile: [u8; 32],
+    pub screen_tile_row_offset: u32,
+}
+
+#[inline(never)]
+pub(crate) fn nvd20_topology(io: &mut dyn Nvd20Io) -> Nvd20Topo {
+    let mut t = Nvd20Topo {
+        gpc_nr: 0,
+        rop_nr: 0,
+        tpc_nr: [0; NVD20_GPC_MAX],
+        tpc_total: 0,
+        tpc_max: 0,
+        ppc_tpc_mask: [[0; NVD20_PPC_NR]; NVD20_GPC_MAX],
+        ppc_tpc_nr: [[0; NVD20_PPC_NR]; NVD20_GPC_MAX],
+        ppc_mask: [0; NVD20_GPC_MAX],
+        tile: [0xff; 32],
+        screen_tile_row_offset: 3,
+    };
+    let fs = io.rd(0x40_9604);
+    if fs == u32::MAX || fs & 0xfff0_0000 == 0xbad0_0000 {
+        return t;
+    }
+    t.gpc_nr = (fs & 0x1f).min(NVD20_GPC_MAX as u32);
+    t.rop_nr = (fs >> 16) & 0x1f;
+    for g in 0..t.gpc_nr as usize {
+        let n = io.rd(nvd20_gpc(g as u32, 0x2608)) & 0x1f;
+        t.tpc_nr[g] = n;
+        t.tpc_max = t.tpc_max.max(n);
+        t.tpc_total += n;
+        for p in 0..NVD20_PPC_NR {
+            let m = io.rd(nvd20_gpc(g as u32, 0x0c30 + p as u32 * 4));
+            if m == 0 || m & 0xfff0_0000 == 0xbad0_0000 {
+                continue;
+            }
+            t.ppc_tpc_mask[g][p] = m;
+            t.ppc_mask[g] |= 1 << p;
+            t.ppc_tpc_nr[g][p] = (m & 0xff).count_ones();
+        }
+    }
+    t.screen_tile_row_offset = match t.tpc_total {
+        15 => 6,
+        14 => 5,
+        13 => 2,
+        11 => 7,
+        10 => 6,
+        7 | 5 => 1,
+        3 => 2,
+        2 | 1 => 1,
+        n => {
+            let primes = [3u32, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61];
+            primes.iter().copied().find(|p| n % p != 0).unwrap_or(3)
+        }
+    };
+    let gn = t.gpc_nr as usize;
+    if gn == 0 || t.tpc_total == 0 {
+        return t;
+    }
+    let mut gpc_map = [0usize; NVD20_GPC_MAX];
+    for (i, m) in gpc_map.iter_mut().enumerate().take(gn) {
+        *m = i;
+    }
+    loop {
+        let mut sorted = true;
+        for i in 0..gn - 1 {
+            if t.tpc_nr[gpc_map[i + 1]] > t.tpc_nr[gpc_map[i]] {
+                gpc_map.swap(i, i + 1);
+                sorted = false;
+            }
+        }
+        if sorted {
+            break;
+        }
+    }
+    let mul = if (t.gpc_nr * t.tpc_max) & 1 != 0 { 2i64 } else { 1 };
+    let comm = i64::from(t.gpc_nr) * i64::from(t.tpc_max) * mul;
+    let mut init_frac = [0i64; NVD20_GPC_MAX];
+    let mut run_err = [0i64; NVD20_GPC_MAX];
+    for i in 0..gn {
+        init_frac[i] = i64::from(t.tpc_nr[gpc_map[i]]) * i64::from(t.gpc_nr) * mul;
+        let init_err = i as i64 * i64::from(t.tpc_max) * mul - comm / 2;
+        run_err[i] = init_frac[i] + init_err;
+    }
+    let mut i = 0usize;
+    let mut guard = 0u32;
+    while i < t.tpc_total as usize && i < 32 && guard < 10_000 {
+        for j in 0..gn {
+            if i >= 32 {
+                break;
+            }
+            if run_err[j] * 2 >= comm {
+                t.tile[i] = gpc_map[j] as u8;
+                i += 1;
+                run_err[j] += init_frac[j] - comm;
+            } else {
+                run_err[j] += init_frac[j];
+            }
+        }
+        guard += 1;
+    }
+    t
+}
+
+pub(crate) fn nvd20_wait_idle(io: &mut dyn Nvd20Io) -> u32 {
+    let mut waited = 0u32;
+    loop {
+        let _ = io.rd(0x40_0700);
+        let busy = io.rd(0x40_060c);
+        if busy & 1 == 0 || busy == u32::MAX {
+            return waited;
+        }
+        if waited >= 2_000_000 {
+            return u32::MAX;
+        }
+        io.udelay(10);
+        waited += 10;
+    }
+}
+
+fn nvd20_poll(io: &mut dyn Nvd20Io, addr: u32, done: &dyn Fn(u32) -> bool) -> (u32, u32) {
+    let mut waited = 0u32;
+    loop {
+        let v = io.rd(addr);
+        if done(v) {
+            return (v, waited);
+        }
+        if waited >= 2_000_000 {
+            return (v, u32::MAX);
+        }
+        io.udelay(10);
+        waited += 10;
+    }
+}
+
+fn nvd20_zcull(io: &mut dyn Nvd20Io, t: &Nvd20Topo) {
+    let total = t.tpc_total.max(1);
+    let magic = 0x0080_0000u32.div_ceil(total);
+    let mut bank = [0u32; NVD20_GPC_MAX];
+    let mut i = 0usize;
+    while i < 32 {
+        let mut data = 0u32;
+        let mut j = 0usize;
+        while j < 8 && i + j < t.tpc_total as usize {
+            let g = (t.tile[i + j] as usize).min(NVD20_GPC_MAX - 1);
+            data |= bank[g] << (j * 4);
+            bank[g] += 1;
+            j += 1;
+        }
+        io.wr(0x41_8980 + (i as u32 / 8) * 4, data);
+        i += 8;
+    }
+    for g in 0..t.gpc_nr {
+        io.wr(nvd20_gpc(g, 0x0914), (t.screen_tile_row_offset << 8) | t.tpc_nr[g as usize]);
+        io.wr(nvd20_gpc(g, 0x0910), 0x0004_0000 | t.tpc_total);
+        io.wr(nvd20_gpc(g, 0x0918), magic);
+    }
+    io.wr(0x41_bfd4, magic);
+}
+
+#[inline(never)]
+pub(crate) fn nvd20_gr_init(io: &mut dyn Nvd20Io, t: &Nvd20Topo, nonctx: &[u8]) -> (u32, u32) {
+    io.mask(0x40_0500, 0x0001_0001, 0);
+    io.wr(0x41_8880, 0);
+    io.wr(0x41_8890, 0);
+    io.wr(0x41_8894, 0);
+    let (mmu_wr, mmu_rd) = (io.rd(0x10_0cc8), io.rd(0x10_0ccc));
+    io.wr(0x41_88b4, mmu_wr);
+    io.wr(0x41_88b8, mmu_rd);
+    let mut pairs = 0u32;
+    for e in nonctx.chunks_exact(8) {
+        io.wr(nvd20_le32(e, 0), nvd20_le32(e, 4));
+        pairs += 1;
+    }
+    let idle = nvd20_wait_idle(io);
+    io.wr(nvd20_gpc(0, 0x3018), 1);
+    nvd20_zcull(io, t);
+    let ltcs = io.rd(0x10_0800);
+    io.wr(0x41_88ac, ltcs);
+    let fbps = io.rd(0x12_0074) & 0xf;
+    io.mask(0x40_8850, 0xf, fbps);
+    io.mask(0x40_8958, 0xf, fbps);
+    io.wr(0x40_0500, 0x0001_0001);
+    io.wr(0x40_0100, 0xffff_ffff);
+    io.wr(0x40_0124, 0x0000_0002);
+    io.wr(0x40_9c24, 0x000e_0000);
+    io.wr(0x40_4000, 0xc000_0000);
+    io.wr(0x40_4600, 0xc000_0000);
+    io.wr(0x40_8030, 0xc000_0000);
+    io.wr(0x40_6018, 0xc000_0000);
+    io.wr(0x40_4490, 0xc000_0000);
+    io.wr(0x40_7020, 0x4000_0000);
+    io.wr(0x40_5840, 0xc000_0000);
+    io.wr(0x40_5844, 0x00ff_ffff);
+    io.mask(0x41_9cc0, 0x8, 0x8);
+    for g in 0..t.gpc_nr {
+        for tpc in 0..t.tpc_nr[g as usize] {
+            io.wr(nvd20_tpc(g, tpc, 0x48c), 0xc000_0000);
+        }
+    }
+    for g in 0..t.gpc_nr {
+        for p in 0..NVD20_PPC_NR as u32 {
+            if t.ppc_mask[g as usize] & (1 << p) != 0 {
+                io.wr(nvd20_ppc(g, p, 0x038), 0xc000_0000);
+            }
+        }
+    }
+    for g in 0..t.gpc_nr {
+        io.wr(nvd20_gpc(g, 0x0420), 0xc000_0000);
+        io.wr(nvd20_gpc(g, 0x0900), 0xc000_0000);
+        io.wr(nvd20_gpc(g, 0x1028), 0xc000_0000);
+        io.wr(nvd20_gpc(g, 0x0824), 0xc000_0000);
+        for tpc in 0..t.tpc_nr[g as usize] {
+            io.wr(nvd20_tpc(g, tpc, 0x508), 0xffff_ffff);
+            io.wr(nvd20_tpc(g, tpc, 0x50c), 0xffff_ffff);
+            io.wr(nvd20_tpc(g, tpc, 0x224), 0xc000_0000);
+            io.wr(nvd20_tpc(g, tpc, 0x084), 0xc000_0000);
+            io.wr(nvd20_tpc(g, tpc, 0x430), 0xc000_0000);
+            io.wr(nvd20_tpc(g, tpc, 0x644), 0x00df_fffe);
+            io.wr(nvd20_tpc(g, tpc, 0x64c), 0x0000_0005);
+        }
+        io.wr(nvd20_gpc(g, 0x2c90), 0xffff_ffff);
+        io.wr(nvd20_gpc(g, 0x2c94), 0xffff_ffff);
+    }
+    for r in 0..t.rop_nr {
+        io.wr(nvd20_rop(r, 0x144), 0x4000_0000);
+        io.wr(nvd20_rop(r, 0x070), 0x4000_0000);
+        io.wr(nvd20_rop(r, 0x204), 0xffff_ffff);
+        io.wr(nvd20_rop(r, 0x208), 0xffff_ffff);
+    }
+    io.wr(0x40_0108, 0xffff_ffff);
+    io.wr(0x40_0138, 0xffff_ffff);
+    io.wr(0x40_0118, 0xffff_ffff);
+    io.wr(0x40_0130, 0xffff_ffff);
+    io.wr(0x40_011c, 0xffff_ffff);
+    io.wr(0x40_0134, 0xffff_ffff);
+    io.wr(0x40_0054, 0x2c35_0f63);
+    (pairs, idle)
+}
+
+#[inline(never)]
+fn nvd20_floorsweep(io: &mut dyn Nvd20Io, t: &Nvd20Topo) {
+    let mut sm = 0u32;
+    for tpc in 0..t.tpc_max {
+        for g in 0..t.gpc_nr {
+            if tpc < t.tpc_nr[g as usize] {
+                io.wr(nvd20_tpc(g, tpc, 0x698), sm);
+                io.wr(nvd20_gpc(g, 0x0c10 + tpc * 4), sm);
+                io.wr(nvd20_tpc(g, tpc, 0x088), sm);
+                io.wr(nvd20_gpc(g, 0x0c08), t.tpc_nr[g as usize]);
+                io.wr(nvd20_gpc(g, 0x0c8c), t.tpc_nr[g as usize]);
+                sm += 1;
+            }
+        }
+    }
+    for (pd, ds) in [(false, true), (true, false)] {
+        let mut gpc = 0u32;
+        for i in 0..4u32 {
+            let mut data = 0u32;
+            let mut j = 0u32;
+            while j < 8 && gpc < t.gpc_nr {
+                data |= t.tpc_nr[gpc as usize] << (j * 4);
+                j += 1;
+                gpc += 1;
+            }
+            if pd {
+                io.wr(0x40_6028 + i * 4, data);
+            }
+            if ds {
+                io.wr(0x40_5870 + i * 4, data);
+            }
+        }
+    }
+    let mut data = [0u32; 6];
+    for i in 0..32usize {
+        data[i / 6] |= u32::from(t.tile[i] & 0x07) << ((i % 6) * 5);
+    }
+    let mut shift = 0u32;
+    let mut ntpcv = t.tpc_total.max(1);
+    while ntpcv & (1 << 4) == 0 && shift < 8 {
+        ntpcv <<= 1;
+        shift += 1;
+    }
+    let mut d2 = [0u32; 2];
+    d2[0] = (ntpcv << 16) | (shift << 21) | (((1u32 << 5) % ntpcv) << 24);
+    for i in 1..7u32 {
+        d2[1] |= ((1u32 << (i + 5)) % ntpcv) << ((i - 1) * 5);
+    }
+    let base = (t.tpc_total << 8) | t.screen_tile_row_offset;
+    io.wr(0x41_8bb8, base);
+    for (i, d) in data.iter().enumerate() {
+        io.wr(0x41_8b08 + i as u32 * 4, *d);
+    }
+    io.wr(0x41_bfd0, base | d2[0]);
+    io.wr(0x41_bfe4, d2[1]);
+    for (i, d) in data.iter().enumerate() {
+        io.wr(0x41_bf00 + i as u32 * 4, *d);
+    }
+    io.wr(0x40_78bc, base);
+    for (i, d) in data.iter().enumerate() {
+        io.wr(0x40_780c + i as u32 * 4, *d);
+    }
+    for i in 0..32u32 {
+        let mut atarget = (t.tpc_total * i / 32).max(1);
+        let mut btarget = t.tpc_total.saturating_sub(atarget);
+        let mut alpha = atarget < btarget;
+        let (mut amask, mut bmask) = (0u64, 0u64);
+        for g in 0..t.gpc_nr as usize {
+            for p in 0..NVD20_PPC_NR {
+                let ppc_tpcs = t.ppc_tpc_nr[g][p];
+                let (abits, bbits) = if alpha {
+                    let a = if atarget != 0 { ppc_tpcs } else { 0 };
+                    (a, ppc_tpcs - a)
+                } else {
+                    let b = if btarget != 0 { ppc_tpcs } else { 0 };
+                    (ppc_tpcs - b, b)
+                };
+                let mut pmask = t.ppc_tpc_mask[g][p];
+                let mut k = ppc_tpcs;
+                while k > abits {
+                    k -= 1;
+                    pmask &= pmask.wrapping_sub(1);
+                }
+                amask |= u64::from(pmask) << (g * 8);
+                pmask ^= t.ppc_tpc_mask[g][p];
+                bmask |= u64::from(pmask) << (g * 8);
+                atarget -= abits.min(atarget);
+                btarget -= bbits.min(btarget);
+                if abits > 0 || bbits > 0 {
+                    alpha = !alpha;
+                }
+            }
+        }
+        let mut j = 0u32;
+        while j < t.gpc_nr {
+            io.wr(0x40_6800 + i * 0x20 + j, amask as u32);
+            io.wr(0x40_6c00 + i * 0x20 + j, bmask as u32);
+            amask >>= 32;
+            bmask >>= 32;
+            j += 4;
+        }
+    }
+    for i in 0..8u32 {
+        io.wr(0x40_64d0 + i * 4, 0);
+    }
+    io.wr(0x40_6500, 0x0000_0001);
+    io.wr(0x40_5b00, (t.tpc_total << 8) | t.gpc_nr);
+    io.mask(0x41_9f78, 0x8, 0);
+}
+
+fn nvd20_icmd(io: &mut dyn Nvd20Io, list: &[u8]) -> u32 {
+    let mut timeouts = 0u32;
+    io.wr(0x40_0208, 0x8000_0000);
+    let mut last = 0u32;
+    let mut first = true;
+    for e in list.chunks_exact(8) {
+        let (addr, data) = (nvd20_le32(e, 0), nvd20_le32(e, 4));
+        if first || data != last {
+            io.wr(0x40_0204, data);
+            last = data;
+            first = false;
+        }
+        io.wr(0x40_0200, addr);
+        if addr & 0xffff == 0xe100 {
+            let _ = nvd20_wait_idle(io);
+        }
+        if nvd20_poll(io, 0x40_0700, &|v| v & 0x4 == 0).1 == u32::MAX {
+            timeouts += 1;
+            if timeouts > 8 {
+                break;
+            }
+        }
+    }
+    io.wr(0x40_0208, 0);
+    timeouts
+}
+
+fn nvd20_mthd(io: &mut dyn Nvd20Io, list: &[u8]) -> u32 {
+    let mut last = 0u32;
+    let mut first = true;
+    let mut n = 0u32;
+    for e in list.chunks_exact(8) {
+        let (addr, data) = (nvd20_le32(e, 0), nvd20_le32(e, 4));
+        if first || data != last {
+            io.wr(0x40_448c, data);
+            last = data;
+            first = false;
+        }
+        io.wr(0x40_4488, 0x8000_0000 | addr);
+        n += 1;
+    }
+    n
+}
+
+#[inline(never)]
+pub(crate) fn nvd20_generate(
+    io: &mut dyn Nvd20Io,
+    t: &Nvd20Topo,
+    inst_word: u32,
+    lists: &Nvd20Lists,
+    header: &mut dyn FnMut(),
+    va: (u64, u64, u64),
+) -> (u32, [u32; 6]) {
+    let (pagepool_va, bundle_va, attrib_va) = va;
+    let mut diag = [0u32; 6];
+    io.wr(0x40_4170, 0x12);
+    let (_, w0) = nvd20_poll(io, 0x40_4170, &|v| v & 0x10 == 0);
+    io.wr(0x40_9614, 0x70);
+    io.udelay(10);
+    io.mask(0x40_9614, 0x700, 0x700);
+    io.udelay(10);
+    let _ = io.rd(0x40_9614);
+    io.wr(0x40_4170, 0x10);
+    let (_, w1) = nvd20_poll(io, 0x40_4170, &|v| v & 0x10 == 0);
+    io.wr(0x40_802c, 1);
+    diag[0] = (w0 & 0xffff) | (w1 << 16);
+    io.mask(0x40_9800, 0x30, 0);
+    io.wr(0x40_9500, inst_word);
+    io.wr(0x40_9504, 0x03);
+    let (mb, wb) = nvd20_poll(io, 0x40_9800, &|v| v & 0x30 != 0);
+    diag[1] = mb;
+    diag[2] = wb;
+    if mb & 0x20 != 0 || mb & 0x10 == 0 {
+        return (1, diag);
+    }
+    header();
+    let ctx = lists.get(lists.ctx);
+    for e in ctx.chunks_exact(12) {
+        io.wr(nvd20_le32(e, 0), nvd20_le32(e, 8));
+    }
+    let i0 = nvd20_wait_idle(io);
+    let idle_timeout = io.mask(0x40_4154, 0xffff_ffff, 0);
+    io.wr(0x40_800c, (pagepool_va >> 8) as u32);
+    io.wr(0x40_8010, 0x8000_0000);
+    io.wr(0x41_9004, (pagepool_va >> 8) as u32);
+    io.wr(0x41_9008, 0);
+    io.wr(0x40_64cc, 0x8000_0000);
+    io.wr(0x41_8e30, 0x8000_0000);
+    let size = NVD20_BUNDLE_SIZE;
+    let state_limit = 0x180u32.min(size / 0x20);
+    io.wr(0x40_8004, (bundle_va >> 8) as u32);
+    io.wr(0x40_8008, 0x8000_0000 | (size >> 8));
+    io.wr(0x41_8e24, (bundle_va >> 8) as u32);
+    io.wr(0x41_8e28, 0x8000_0000 | (size >> 8));
+    io.wr(0x40_64c8, (state_limit << 16) | 0x2c0);
+    io.wr(0x41_8810, 0x8000_0000 | (attrib_va >> 12) as u32);
+    io.wr(0x41_9848, 0x1000_0000 | (attrib_va >> 12) as u32);
+    io.wr(0x41_9c2c, 0x1000_0000 | (attrib_va >> 12) as u32);
+    let (alpha, attrib) = (NVD20_ALPHA_NR, NVD20_ATTRIB_NR);
+    let mut bo = 0u32;
+    let mut ao = NVD20_ATTRIB_NR_MAX * t.tpc_total;
+    io.wr(0x40_5830, (attrib << 16) | alpha);
+    io.wr(0x40_64c4, ((alpha / 4) << 16) | 0xffff);
+    let mut n = 0u32;
+    for g in 0..t.gpc_nr as usize {
+        for p in 0..NVD20_PPC_NR {
+            let u = 0x41_8ea0 + n * 4;
+            n += 1;
+            if t.ppc_mask[g] & (1 << p) == 0 {
+                continue;
+            }
+            let nr = t.ppc_tpc_nr[g][p];
+            let (as_, bs) = (alpha * nr, attrib * nr);
+            let o = nvd20_ppc(g as u32, p as u32, 0);
+            io.wr(o + 0xc0, bs);
+            io.wr(o + 0xf4, bo);
+            bo += NVD20_ATTRIB_NR_MAX * nr;
+            io.wr(o + 0xe4, as_);
+            io.wr(o + 0xf8, ao);
+            ao += NVD20_ALPHA_NR_MAX * nr;
+            io.wr(u, ((bs / 3) << 16) | bs);
+        }
+    }
+    io.mask(0x41_8c6c, 0x0000_0001, 0x0000_0001);
+    io.mask(0x41_980c, 0x0000_0010, 0x0000_0010);
+    io.mask(0x41_be08, 0x0000_0004, 0x0000_0004);
+    io.mask(0x40_64c0, 0x8000_0000, 0x8000_0000);
+    io.mask(0x40_5800, 0x0800_0000, 0x0800_0000);
+    io.mask(0x41_9c00, 0x0000_0008, 0x0000_0008);
+    nvd20_floorsweep(io, t);
+    let i1 = nvd20_wait_idle(io);
+    let bundle = lists.get(lists.bundle);
+    let icmd_timeouts = nvd20_icmd(io, bundle);
+    io.wr(0x40_4154, idle_timeout);
+    let mthds = nvd20_mthd(io, lists.get(lists.method));
+    io.mask(0x41_9e00, 0x0080_8080, 0x0080_8080);
+    io.mask(0x41_9ccc, 0x8000_0000, 0x8000_0000);
+    io.mask(0x41_9f80, 0x8000_0000, 0x8000_0000);
+    io.mask(0x41_9f88, 0x8000_0000, 0x8000_0000);
+    let i2 = nvd20_wait_idle(io);
+    diag[3] = (if i0 == u32::MAX { 1 } else { 0 })
+        | (if i1 == u32::MAX { 2 } else { 0 })
+        | (if i2 == u32::MAX { 4 } else { 0 })
+        | (icmd_timeouts << 8)
+        | (((ctx.len() / 12) as u32) << 16);
+    diag[4] = ((bundle.len() / 8) as u32) | (mthds << 16);
+    io.mask(0x40_9800, 0x3, 0);
+    io.wr(0x40_9500, inst_word);
+    io.wr(0x40_9504, 0x09);
+    let (ms, ws) = nvd20_poll(io, 0x40_9800, &|v| v & 0x3 != 0);
+    diag[5] = ms;
+    io.mask(0x40_9b00, 0x8000_0000, 0);
+    if ms & 0x2 != 0 || ms & 0x1 == 0 {
+        diag[2] = ws;
+        return (2, diag);
+    }
+    (3, diag)
+}
+
+
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
 const BUS_FLUSH_REG: u64 = 0x7_0000;
@@ -1755,6 +2349,9 @@ pub struct LiveEngine {
     pub gr_ctx_count: usize,
     /// Backing VRAM physical address of the immutable FECS-saved golden GR context image.
     pub gr_ctx_vram: u64,
+    /// GM107 golden context created (NVD-20), and its attribute buffer byte size.
+    pub nvd20_golden_ok: bool,
+    pub nvd20_attrib_bytes: u64,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -1986,6 +2583,15 @@ impl LiveEngine {
         !self.arch_mode.is_maxwell()
     }
 
+    /// On a Maxwell engine, whether the GPU runs 128 KiB big pages (`NV_PFB_PRI_MMU_CTRL`
+    /// `0x100c80` bit 0 clear); `None` on any other architecture.
+    pub fn maxwell_big_page_128k(&self) -> Option<bool> {
+        match self.arch_mode {
+            EngineArchMode::Maxwell(_) => Some(self.rd32(0x10_0c80) & 1 == 0),
+            _ => None,
+        }
+    }
+
     pub const fn new() -> Self {
         Self {
             #[cfg(not(nv_rs_edu_guest))]
@@ -2033,6 +2639,8 @@ impl LiveEngine {
             }; CONTEXT_BUFFERS],
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
+            nvd20_golden_ok: false,
+            nvd20_attrib_bytes: 0,
             tsg_gr_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
@@ -3222,7 +3830,7 @@ impl LiveEngine {
         }
         if self.rm_default_pdb == 0 {
             let root_bytes = if self.arch_mode.is_maxwell() {
-                0x4000
+                0x2_0000
             } else {
                 0x1000
             };
@@ -3237,6 +3845,238 @@ impl LiveEngine {
             self.rm_default_pdb = root;
         }
         Some(self.rm_default_pdb)
+    }
+
+    fn nvd17_v1_shift(&self) -> u8 {
+        if self.rd32(0x10_0c80) & 1 != 0 {
+            16
+        } else {
+            17
+        }
+    }
+
+    fn nvd17_v1_pt(&mut self, pdb: u64, va: u64, alloc: bool) -> Option<(u64, u64)> {
+        if va >> 40 != 0 {
+            return None;
+        }
+        let shift = self.nvd17_v1_shift();
+        let walk = mmu_v1::walk_va(va, shift).ok()?;
+        let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+        let raw = u64::from(self.pramin_read32(pde_addr))
+            | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+        let dec = mmu_v1::decode_pde_multi(raw);
+        if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
+            return Some((dec.addr_small, u64::from(walk.small_pte_index)));
+        }
+        if !alloc {
+            return None;
+        }
+        let pt_bytes = 8u64 << (u64::from(shift) - 2);
+        let pt = self.alloc_vram(pt_bytes, 0x1000)?;
+        self.pramin_zero(pt, pt_bytes);
+        let mut next = dec;
+        next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
+        next.addr_small = pt;
+        next.vol_small = false;
+        self.pramin_write64(pde_addr, mmu_v1::encode_pde_multi(next));
+        Some((pt, u64::from(walk.small_pte_index)))
+    }
+
+    fn nvd17_v1_pte(addr: u64, sysmem: bool) -> u64 {
+        mmu_v1::encode_pte(mmu_v1::PteParams {
+            valid: true,
+            privilege: false,
+            read_only: false,
+            encrypted: false,
+            phys_addr: addr,
+            peer_id: 0,
+            volatile: sysmem,
+            aperture: if sysmem {
+                mmu_v1::PteAperture::SysMemCoh
+            } else {
+                mmu_v1::PteAperture::VideoMemory
+            },
+            lock: false,
+            kind: mmu_v1::NV_MMU_PTE_KIND_PITCH,
+            comptagline: 0,
+            read_disable: false,
+            write_disable: false,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_rm_default_v1(
+        &mut self,
+        va_base: u64,
+        page_count: u64,
+        phys_span_ok: impl FnOnce(u64) -> bool,
+        sysmem: bool,
+        mut addr: impl FnMut(u64) -> Option<u64>,
+    ) -> Result<(), NvStatus> {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
+        if page_count == 0 {
+            return Ok(());
+        }
+        let span = page_count.checked_mul(0x1000).ok_or(status::NO_MEMORY)?;
+        va_base.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
+        if !phys_span_ok(span) {
+            return Err(status::NO_MEMORY);
+        }
+        let pde_shift = u64::from(self.nvd17_v1_shift()) + 10;
+        let mut cur: Option<(u64, u64)> = None;
+        for i in 0..page_count {
+            let va = va_base + i * 0x1000;
+            let pt = match cur {
+                Some((p, t)) if p == va >> pde_shift => t,
+                _ => {
+                    let Some((t, _)) = self.nvd17_v1_pt(pde3, va, true) else {
+                        return Err(status::NO_MEMORY);
+                    };
+                    cur = Some((va >> pde_shift, t));
+                    t
+                }
+            };
+            let Some(a) = addr(i) else {
+                return Err(status::NO_MEMORY);
+            };
+            let idx_p = (va >> 12) & ((1u64 << (pde_shift - 12)) - 1);
+            self.pramin_write64(pt + idx_p * 8, Self::nvd17_v1_pte(a, sysmem));
+        }
+        self.flush_bus_checked()?;
+        self.flush_tlb_checked(pde3)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn nvd20_golden_maxwell(&mut self, ctx_vram: u64, ctx_size: u64) {
+        self.nvd20_golden_ok = false;
+        let pci = self.pci;
+        let lists = unsafe { &*core::ptr::addr_of!(NVD20_LISTS) };
+        if !lists.ready {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00f0, 1) };
+            return;
+        }
+        let topo = nvd20_topology(&mut Nvd20Engine(self));
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                0x4c47_00f1,
+                topo.gpc_nr | (topo.rop_nr << 8) | (topo.tpc_total << 16),
+            );
+        }
+        if topo.tpc_total == 0 || ctx_size == 0 {
+            return;
+        }
+        let attrib_bytes = (0x20u64
+            * u64::from(NVD20_ATTRIB_NR_MAX + NVD20_ALPHA_NR_MAX)
+            * u64::from(topo.tpc_total))
+        .div_ceil(0x1000)
+            * 0x1000;
+        let ctx_bytes = ctx_size.div_ceil(0x1000) * 0x1000;
+        let Some(bundle) = self.alloc_vram(u64::from(NVD20_BUNDLE_SIZE), 0x1000) else {
+            return;
+        };
+        let Some(pagepool) = self.alloc_vram(NVD20_PAGEPOOL_SIZE, 0x1000) else {
+            return;
+        };
+        let Some(attrib) = self.alloc_vram(attrib_bytes, 0x1000) else {
+            return;
+        };
+        let Some(pgd) = self.alloc_vram(0x2_0000, 0x1000) else {
+            return;
+        };
+        let Some(inst) = self.alloc_vram(0x1000, 0x1000) else {
+            return;
+        };
+        self.pramin_zero(bundle, u64::from(NVD20_BUNDLE_SIZE));
+        self.pramin_zero(pagepool, NVD20_PAGEPOOL_SIZE);
+        self.pramin_zero(attrib, attrib_bytes);
+        self.pramin_zero(pgd, 0x2_0000);
+        self.pramin_zero(inst, 0x1000);
+        let maps = [
+            (GOLDEN_CTX_VA, ctx_vram, ctx_bytes),
+            (GOLDEN_BUNDLE_CB_VA, bundle, u64::from(NVD20_BUNDLE_SIZE)),
+            (GOLDEN_PAGEPOOL_VA, pagepool, NVD20_PAGEPOOL_SIZE),
+            (GOLDEN_ATTRIB_CB_VA, attrib, attrib_bytes),
+        ];
+        for (va, phys, bytes) in maps {
+            let mut off = 0u64;
+            while off < bytes {
+                let Some((pt, idx)) = self.nvd17_v1_pt(pgd, va + off, true) else {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_00f0, 2) };
+                    return;
+                };
+                self.pramin_write64(pt + idx * 8, Self::nvd17_v1_pte(phys + off, false));
+                off += 0x1000;
+            }
+        }
+        self.pramin_write32(inst + 0x200, (pgd as u32) & !0xfff);
+        self.pramin_write32(inst + 0x204, (pgd >> 32) as u32);
+        self.pramin_write32(inst + 0x208, 0xffff_ffff);
+        self.pramin_write32(inst + 0x20c, 0x0000_00ff);
+        self.pramin_write32(inst + 0x210, ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4);
+        self.pramin_write32(inst + 0x214, ((GOLDEN_CTX_VA >> 32) as u32) & 0xff);
+        self.pramin_write32(ctx_vram + 0x1c, 1);
+        self.flush_bus();
+        let _ = self.flush_tlb(pgd);
+        let inst_word = 0x8000_0000 | ((inst >> 12) as u32 & 0x0fff_ffff);
+        let (step, diag) = {
+            let engine: &LiveEngine = self;
+            let mut header = || {
+                engine.pramin_write32(ctx_vram + 0x1c, 1);
+                engine.pramin_write32(ctx_vram + 0x20, 0);
+                engine.pramin_write32(ctx_vram + 0x28, 0);
+                engine.pramin_write32(ctx_vram + 0x2c, 0);
+                engine.flush_bus();
+            };
+            nvd20_generate(
+                &mut Nvd20Engine(engine),
+                &topo,
+                inst_word,
+                lists,
+                &mut header,
+                (GOLDEN_PAGEPOOL_VA, GOLDEN_BUNDLE_CB_VA, GOLDEN_ATTRIB_CB_VA),
+            )
+        };
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_00f2, step);
+            nv_rs_bringup_note(pci, 0x4c47_00f3, diag[1]);
+            nv_rs_bringup_note(pci, 0x4c47_00f4, diag[3]);
+            nv_rs_bringup_note(pci, 0x4c47_00f5, diag[5]);
+        }
+        self.pramin_write32(inst + 0x210, 0);
+        self.pramin_write32(inst + 0x214, 0);
+        self.flush_bus();
+        if step == 3 {
+            self.bundle_cb_phys = bundle;
+            self.pagepool_phys = pagepool;
+            self.attrib_cb_phys = attrib;
+            self.nvd20_attrib_bytes = attrib_bytes;
+            self.nvd20_golden_ok = true;
+        }
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00f6, u32::from(self.nvd20_golden_ok)) };
+    }
+
+    fn nvd20_fresh_ctx_header(&self, vram: u64) {
+        if !self.arch_mode.is_maxwell() || !self.nvd20_golden_ok {
+            return;
+        }
+        for (off, val) in [
+            (0xf4u64, 0u32),
+            (0xf8, 0),
+            (0x10, 0),
+            (0x14, 0),
+            (0x18, 0),
+            (0x1c, 1),
+            (0x20, 0),
+            (0x28, 0),
+            (0x2c, 0),
+        ] {
+            self.pramin_write32(vram + off, val);
+        }
+        self.flush_bus();
     }
 
     fn is_default_pdb(&self, pde3: u64) -> bool {
@@ -4362,11 +5202,23 @@ impl LiveEngine {
     ) -> Result<(), NvStatus> {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.uses_mmu_v2() {
-            return Err(status::NOT_SUPPORTED);
-        }
         if !self.active || self.pci.is_null() {
             return Err(status::INVALID_STATE);
+        }
+        if self.arch_mode.is_maxwell() {
+            let gpu_id = self.gpu_id;
+            return self.map_rm_default_v1(va_base, page_count, |_| true, true, |page| {
+                let mut dma = 0u64;
+                if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, os_token, start_page + page, &mut dma) }
+                    != 0
+                {
+                    return None;
+                }
+                Some(dma)
+            });
+        }
+        if !self.uses_mmu_v2() {
+            return Err(status::NOT_SUPPORTED);
         }
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
         let st = self.map_sysmem_in_pdb_full(
@@ -5244,14 +6096,31 @@ impl LiveEngine {
         if size == 0 {
             return status::OK;
         }
-        if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
-        }
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
         }
         if self.rm_default_pdb == 0 {
             return status::OK;
+        }
+        if self.arch_mode.is_maxwell() {
+            let page_count = size.div_ceil(0x1000);
+            let pde3 = self.rm_default_pdb;
+            for i in 0..page_count {
+                let va = va_base + i * 0x1000;
+                if let Some((pt, pte_idx)) = self.nvd17_v1_pt(pde3, va, false) {
+                    self.pramin_write64(pt + pte_idx * 8, 0);
+                }
+            }
+            if let Err(st) = self.flush_bus_checked() {
+                return st;
+            }
+            return match self.flush_tlb_checked(pde3) {
+                Ok(()) => status::OK,
+                Err(st) => st,
+            };
+        }
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
         }
         self.unmap_in_pdb_checked(self.rm_default_pdb, va_base, size, restore_sparse)
     }
@@ -5354,11 +6223,20 @@ impl LiveEngine {
     ) -> Result<(), NvStatus> {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.uses_mmu_v2() {
-            return Err(status::NOT_SUPPORTED);
-        }
         if !self.active || self.pci.is_null() {
             return Err(status::INVALID_STATE);
+        }
+        if self.arch_mode.is_maxwell() {
+            return self.map_rm_default_v1(
+                va_base,
+                size.div_ceil(0x1000),
+                |span| vram_phys.checked_add(span - 1).is_some(),
+                false,
+                |page| Some(vram_phys + page * 0x1000),
+            );
+        }
+        if !self.uses_mmu_v2() {
+            return Err(status::NOT_SUPPORTED);
         }
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
         let st = self.map_vram_in_pdb_full(
@@ -7766,6 +8644,7 @@ impl LiveEngine {
                 ScrubCeOutcome::Unavailable => {
                     self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
                     self.flush_bus();
+                    self.nvd20_fresh_ctx_header(vram);
                 }
                 ScrubCeOutcome::RetirePending { submitted } => {
                     // Quarantine only a destination that actually received a submitted copy
@@ -7796,6 +8675,7 @@ impl LiveEngine {
             ScrubCeOutcome::Unavailable => {
                 self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
                 self.flush_bus();
+                self.nvd20_fresh_ctx_header(vram);
             }
             ScrubCeOutcome::RetirePending { submitted } => {
                 if !submitted {
@@ -7819,6 +8699,16 @@ impl LiveEngine {
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
+        if self.arch_mode.is_maxwell() {
+            if !self.nvd20_golden_ok {
+                return [(0, 0, 0); 3];
+            }
+            return [
+                (GOLDEN_BUNDLE_CB_VA, self.bundle_cb_phys, u64::from(NVD20_BUNDLE_SIZE)),
+                (GOLDEN_PAGEPOOL_VA, self.pagepool_phys, NVD20_PAGEPOOL_SIZE),
+                (GOLDEN_ATTRIB_CB_VA, self.attrib_cb_phys, self.nvd20_attrib_bytes),
+            ];
+        }
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
         [
             (
@@ -8994,13 +9884,187 @@ impl LiveEngine {
     }
 
     #[inline(never)]
+    fn invalidate_maxwell_bar1(&self, pde_phys: u64) -> Result<(), i32> {
+        self.wait_pascal_mmu(mmu_v2_pascal::MMU_CTRL_PRI_FIFO_SPACE)?;
+        let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+            pdb_phys: pde_phys,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: false,
+            hubtlb_only: true,
+            sys_membar: true,
+            ack_type: 1,
+        });
+        for op in &ops[..2] {
+            let MmioOp::Write32 { reg, val } = *op else {
+                return Err(-22);
+            };
+            self.write_pascal_register(u64::from(reg), val)?;
+        }
+        self.wait_pascal_mmu(mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY)?;
+        self.flush_pascal_bar1()?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn bind_maxwell_userd_bar1(&mut self, data: u64, bytes: u64) -> Result<(), i32> {
+        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
+        use nv_rs_core::mmu::bar1_setup::BAR1_BLOCK;
+        use nv_rs_core::uvm::mmu_v1 as uvm_mmu_v1;
+        use nv_rs_core::uvm::va_space::Protection;
+
+        const PDE_BYTES: u64 = 0x1_0000;
+        const PT_BYTES: u64 = 0x4_0000;
+        const TOTAL_BYTES: u64 = PDE_BYTES + PT_BYTES + Span::PAGE;
+
+        let reg = u64::from(BAR1_BLOCK);
+        let previous = self.read_pri_register(BAR1_BLOCK).ok_or(-5)?;
+        let userd_reg = u64::from(nv_rs_core::fifo::load::BAR1_USERD_BASE);
+        let previous_userd = self.read_pri_register(userd_reg as u32).ok_or(-5)?;
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x4c47_007e, previous);
+            nv_rs_bringup_note(self.pci, 0x4c47_007f, previous_userd);
+        }
+        if self.pascal_userd_bar1.is_some()
+            || previous_userd & (1 << 28) != 0
+            || !self.wait_pascal_bar1_bind()
+        {
+            return Err(-16);
+        }
+        let mut aperture = 0;
+        if unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0
+            || Span::VA + bytes > aperture
+        {
+            return Err(-22);
+        }
+        let table = self.alloc_vram(TOTAL_BYTES, Span::PAGE).ok_or(-12)?;
+        let pde_phys = table;
+        let pt_phys = table + PDE_BYTES;
+        let instance = table + PDE_BYTES + PT_BYTES;
+        self.pramin_zero_pascal_checked(pde_phys, 0x1000)?;
+        self.pramin_zero_pascal_checked(pt_phys + 0x1000, 0x2000)?;
+        self.pramin_zero_pascal_checked(instance, Span::PAGE)?;
+
+        let pde = uvm_mmu_v1::make_pde(None, Some((pt_phys, true)));
+        self.pramin_write64(pde_phys, pde);
+        let start_pte = Span::VA >> 12;
+        let pages = bytes / Span::PAGE;
+        for page in 0..pages {
+            let pte = uvm_mmu_v1::make_pte(
+                uvm_mmu_v1::Aperture::Video,
+                data + page * Span::PAGE,
+                Protection::ReadWriteAtomic,
+                false,
+            );
+            self.pramin_write64(pt_phys + (start_pte + page) * 8, pte);
+        }
+
+        let pdb_lo = (pde_phys as u32) & !0xfff;
+        let pdb_hi = (pde_phys >> 32) as u32;
+        let limit = Span::VA + bytes - 1;
+        self.pramin_write32(instance + 0x200, pdb_lo);
+        self.pramin_write32(instance + 0x204, pdb_hi);
+        self.pramin_write64(instance + 0x208, limit);
+
+        let samples = [(0x400, 0x73c1_0001u32), (bytes - 4, 0x73c1_0002u32)];
+        for (off, value) in samples {
+            self.pramin_write32(data + off, value);
+        }
+        let flushed = self.flush_pascal_bar1();
+        let valid = flushed.is_ok()
+            && self.pramin_read32_checked(instance + 0x200) == Some(pdb_lo)
+            && self.pramin_read32_checked(instance + 0x204) == Some(pdb_hi)
+            && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
+            && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
+            && samples
+                .iter()
+                .all(|&(off, expected)| self.pramin_read32_checked(data + off) == Some(expected));
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_007a, u32::from(valid)) };
+        let mapped = if valid {
+            unsafe { nv_rs_pci_bar1_map(self.pci, Span::VA, bytes) }
+        } else {
+            -5
+        };
+        if mapped != 0 {
+            for (off, _) in samples {
+                self.pramin_write32(data + off, 0);
+            }
+            self.flush_bus();
+            return Err(mapped);
+        }
+
+        let bind = (1 << 31) | (instance >> 12) as u32;
+        let userd = (1 << 28) | (Span::VA >> 12) as u32;
+        self.pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data,
+            bytes,
+            previous_block: previous,
+            previous_userd,
+            programmed_block: bind,
+            programmed_userd: userd,
+            ready: false,
+        });
+        let result = (|| {
+            self.write_pascal_register(reg, bind)?;
+            if !self.wait_pascal_bar1_bind() || self.read_pri_register(BAR1_BLOCK) != Some(bind) {
+                return Err(-5);
+            }
+            let invalidate = self.invalidate_maxwell_bar1(pde_phys);
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4c47_007b, invalidate.err().unwrap_or(0) as u32)
+            };
+            invalidate?;
+            for (off, expected) in samples {
+                let mut value = 0;
+                let rc = unsafe { nv_rs_pci_bar1_read32(self.pci, off, &mut value) };
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0072, value) };
+                if rc != 0 || value != expected {
+                    return Err(-5);
+                }
+                let rc = unsafe { nv_rs_pci_bar1_write32(self.pci, off, !expected) };
+                if rc != 0 {
+                    return Err(rc);
+                }
+            }
+            self.flush_pascal_bar1()?;
+            for (off, expected) in samples {
+                let observed = self.pramin_read32_checked(data + off);
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0073, observed.unwrap_or(u32::MAX)) };
+                if observed != Some(!expected) {
+                    return Err(-5);
+                }
+            }
+            Ok(())
+        })();
+        unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+        for (off, _) in samples {
+            self.pramin_write32(data + off, 0);
+        }
+        let flushed = self.flush_pascal_bar1();
+        if let Err(error) = result.and(flushed) {
+            self.restore_pascal_userd_bar1()?;
+            return Err(error);
+        }
+        if self.write_pascal_register(userd_reg, userd).is_err()
+            || self.read_pri_register(userd_reg as u32) != Some(userd)
+        {
+            self.restore_pascal_userd_bar1()?;
+            return Err(-5);
+        }
+        if let Some(binding) = &mut self.pascal_userd_bar1 {
+            binding.ready = true;
+        }
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0075, userd) };
+        Ok(())
+    }
+
     fn init_pascal_userd_bar1(&mut self, chip: ChipId) -> Result<(), i32> {
         use nv_rs_core::gpu::mc_load::PMC_ENABLE;
         const PMC_ENABLE_PFIFO: u32 = 1 << 8;
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
+        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) && !chip.is_maxwell() {
             return Ok(());
         }
         let pmc = self.read_pri_register(PMC_ENABLE).ok_or(-5)?;
@@ -9014,7 +10078,11 @@ impl LiveEngine {
         }
         let cursor = self.vram_cursor;
         let data = self.alloc_vram(bytes, Span::PAGE).ok_or(-12)?;
-        let result = self.bind_pascal_userd_bar1(data, bytes);
+        let result = if chip.is_maxwell() {
+            self.bind_maxwell_userd_bar1(data, bytes)
+        } else {
+            self.bind_pascal_userd_bar1(data, bytes)
+        };
         if result.is_err() && self.pascal_userd_bar1.is_none() {
             self.vram_cursor = cursor;
         }
@@ -9148,6 +10216,9 @@ impl LiveEngine {
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
+        }
+        if profile.id.is_maxwell() && self.gr_ctx_vram != 0 {
+            self.nvd20_golden_maxwell(self.gr_ctx_vram, main_sz);
         }
         self.active = true;
         self.start_pex_util_counters();
@@ -10904,7 +11975,7 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) && !self.arch_mode.is_maxwell() {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -10966,6 +12037,13 @@ impl Engine for LiveEngine {
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
         if !self.record_channel(channel) {
             return status::NO_MEMORY;
+        }
+        // NVD-19: Maxwell PBDMA requires RAMFC FEATURE_ENABLE (0x9c) CMD_TYPES = NEW (bits 9:8 = 1).
+        if self.arch_mode.is_maxwell() && (word >> 28) & 3 == 0 {
+            let inst = u64::from(word & 0x0fff_ffff) << 12;
+            let before = self.pramin_read32(inst + 0x9c);
+            self.pramin_write32(inst + 0x9c, (before & !0x300) | 0x100);
+            self.flush_bus();
         }
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
         status::OK
@@ -11046,6 +12124,10 @@ impl Engine for LiveEngine {
 
     fn runlist_flush(&mut self, _gpu: u32) {
         let _ = self.rd32(0x2100);
+    }
+
+    fn uses_mmu_v1(&mut self, _gpu: u32) -> bool {
+        self.arch_mode.is_maxwell()
     }
 
     fn runlist_wait(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
@@ -11203,11 +12285,21 @@ impl Engine for LiveEngine {
             let mut io = self.scrub_ce_io(None);
             let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, runlist);
         }
-        if st == status::TIMEOUT && self.arch_mode.is_pascal() {
+        if st == status::TIMEOUT && (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell()) {
             let pending = self.rd32(0x2284u64 + 8 * u64::from(runlist));
+            let intr0 = self.rd32(0x2100);
+            let rl_base = self.rd32(RUNLIST_BASE_REG);
+            let rl_entries = self.runlist_entries;
+            let bar1_base = self.rd32(0x2254);
+            let bind_err = self.rd32(0x252c);
             unsafe {
                 nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
                 nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e0, intr0);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e1, rl_base);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e2, rl_entries);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e3, bar1_base);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e4, bind_err);
             }
         }
         st
@@ -11466,21 +12558,36 @@ impl Engine for LiveEngine {
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
         let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
-            let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-            if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
-                let pte_idx = (va >> 12) & 0x1ff;
-                self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
-                self.flush_bus();
-                if self.flush_tlb(pde3) {
-                    (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+            if self.arch_mode.is_maxwell() {
+                if let Some((pt, idx)) = self.nvd17_v1_pt(pde3, va, true) {
+                    self.pramin_write64(pt + idx * 8, Self::nvd17_v1_pte(ctx_phys, false));
+                    self.flush_bus();
+                    if self.flush_tlb(pde3) {
+                        (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+                    } else {
+                        self.pramin_write64(pt + idx * 8, 0);
+                        ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                    }
                 } else {
-                    self.pramin_write64(pte4k + pte_idx * 8, 0);
-                    self.retire_created_pt_links(pde3, &mut created_links.0);
                     ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
                 }
             } else {
-                self.retire_created_pt_links(pde3, &mut created_links.0);
-                ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
+                if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
+                    let pte_idx = (va >> 12) & 0x1ff;
+                    self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
+                    self.flush_bus();
+                    if self.flush_tlb(pde3) {
+                        (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+                    } else {
+                        self.pramin_write64(pte4k + pte_idx * 8, 0);
+                        self.retire_created_pt_links(pde3, &mut created_links.0);
+                        ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                    }
+                } else {
+                    self.retire_created_pt_links(pde3, &mut created_links.0);
+                    ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                }
             }
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)

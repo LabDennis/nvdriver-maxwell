@@ -795,7 +795,9 @@ pub fn boost_gm107_k2200_p0(
             });
         }
         let entry_duty = read(io, PWM_DUTY)?;
-        if !(K2200_MIN_ENTRY_DUTY..=K2200_MAX_DUTY).contains(&entry_duty) {
+        // Never accept an idle duty above the target P0 duty (would lower voltage before enabling PLLs).
+        let max_entry_duty = target.pwm_duty.min(K2200_MAX_DUTY);
+        if !(K2200_MIN_ENTRY_DUTY..=max_entry_duty).contains(&entry_duty) {
             return Err(ClockError::Readback {
                 offset: PWM_DUTY,
                 value: entry_duty,
@@ -1115,7 +1117,9 @@ pub fn boost_gm107_k2200(
             });
         }
         let entry_duty = read(io, PWM_DUTY)?;
-        if !(K2200_MIN_IDLE_DUTY..=K2200_MAX_DUTY).contains(&entry_duty) {
+        // Never accept an idle duty above the target duty (would lower voltage before enabling PLLs).
+        let max_entry_duty = target.pwm_duty.min(K2200_MAX_DUTY);
+        if !(K2200_MIN_IDLE_DUTY..=max_entry_duty).contains(&entry_duty) {
             return Err(ClockError::Readback {
                 offset: PWM_DUTY,
                 value: entry_duty,

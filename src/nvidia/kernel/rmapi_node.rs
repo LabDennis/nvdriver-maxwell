@@ -711,6 +711,8 @@ unsafe extern "C" {
     fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
+    #[cfg(not(test))]
+    fn nv_rs_hwmon_invalidate_mem_util(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_temp_limits(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
@@ -7113,8 +7115,14 @@ pub(crate) unsafe fn update_live_telemetry(
         } else {
             f.live_power_mw = 0;
         }
+        let invalidate_hwmon_mem_util = hw_util.is_none();
         #[cfg(test)]
-        let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok);
+        let _ = (
+            invalidate_hwmon_mem_clk,
+            invalidate_hwmon_volt,
+            invalidate_hwmon_mem_util,
+            bar0_ok,
+        );
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -7123,7 +7131,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 Some(f.live_gpc_khz),
                 f.reported_mclk_khz(),
                 Some(f.live_gpu_util_pct),
-                Some(f.live_mem_util_pct),
+                hw_util.map(|_| f.live_mem_util_pct),
             )
             .with_volt_uv(f.live_volt_uv);
             if bar0_ok {
@@ -7171,6 +7179,9 @@ pub(crate) unsafe fn update_live_telemetry(
             }
             if invalidate_hwmon_mem_clk {
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
+            }
+            if invalidate_hwmon_mem_util {
+                nv_rs_hwmon_invalidate_mem_util(gpu_id);
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
             #[cfg(not(nv_rs_edu_guest))]
@@ -15083,7 +15094,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_memory_report(gpu_id: u32, pid: u32, out: *
                 base: v.base,
                 last: v.last,
             });
-            let stats = video.and_then(|region| node.classes.memory.video_heap_stats(gpu_id, region).ok());
+            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let stats = video.and_then(|region| {
+                node.classes
+                    .memory
+                    .video_heap_stats_with_base_and_engine(engine, gpu_id, region)
+                    .ok()
+                    .map(|(used, largest_free, _)| (used, largest_free))
+            });
             let Some(report) = legacy_memory_report(facts.vram_total_bytes, video, stats) else {
                 return false;
             };

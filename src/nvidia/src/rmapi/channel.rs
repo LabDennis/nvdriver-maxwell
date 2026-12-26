@@ -1131,6 +1131,33 @@ pub trait Engine {
         }
     }
 
+    /// True when `gpu` can map `phys_gpu`'s video memory through a direct peer BAR1 window
+    /// (without hardware P2P mailbox support).
+    fn can_map_peer_vram(&self, _gpu: u32, _phys_gpu: u32) -> bool {
+        false
+    }
+
+    /// Maps `phys_gpu`'s video memory range `[vram_phys, vram_phys + size)` into `gpu`'s
+    /// page directory `pdb_phys` (or default VA space when `pdb_phys == 0`) via a peer BAR1
+    /// aperture. Callers only invoke this when `gpu != phys_gpu` and
+    /// [`Engine::can_map_peer_vram`] returned `true`.
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_peer_vram_with_flags(
+        &mut self,
+        _gpu: u32,
+        _phys_gpu: u32,
+        _pdb_phys: u64,
+        _va: u64,
+        _vram_phys: u64,
+        _size: u64,
+        _pte_kind: u8,
+        _read_only: bool,
+        _volatile: bool,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
     /// Unmaps `[va, va + size)` from the explicit page directory `pdb_phys` and invalidates TLB.
     fn unmap_space(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
         status::NOT_SUPPORTED

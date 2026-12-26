@@ -2290,7 +2290,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if space_dir_gpu != 0 && space_dir_gpu != gpu {
             return status::INVALID_ARGUMENT;
         }
-        if matches!(mem.backing, Backing::Video { .. }) && gpu != phys_gpu {
+        if matches!(mem.backing, Backing::Video { .. })
+            && gpu != phys_gpu
+            && !engine.can_map_peer_vram(gpu, phys_gpu)
+        {
             return status::NOT_SUPPORTED;
         }
         let Some(avail) = size.checked_sub(eff_offset) else {
@@ -3163,16 +3166,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         ..
                     } = backing
                     {
-                        engine.map_space_vram_with_flags(
-                            plan.gpu,
-                            plan.space_pdb,
+                        Self::map_video_extent(
+                            engine,
+                            plan,
                             plan.va_aligned,
                             offset.saturating_add(plan.mem_off_aligned),
                             plan.map_len,
                             kind,
                             read_only,
                             volatile,
-                            plan.dma_sparse,
                         )
                     } else {
                         return self
@@ -3298,6 +3300,46 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    fn map_video_extent(
+        engine: &mut dyn Engine,
+        plan: &DmaMapExecPlan,
+        dst_va: u64,
+        vram_off: u64,
+        seg_len: u64,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> NvStatus {
+        if plan.gpu != plan.phys_gpu {
+            engine.map_space_peer_vram_with_flags(
+                plan.gpu,
+                plan.phys_gpu,
+                plan.space_pdb,
+                dst_va,
+                vram_off,
+                seg_len,
+                kind,
+                read_only,
+                volatile,
+                plan.dma_sparse,
+            )
+        } else {
+            engine.map_space_vram_with_flags(
+                plan.gpu,
+                plan.space_pdb,
+                dst_va,
+                vram_off,
+                seg_len,
+                kind,
+                read_only,
+                volatile,
+                plan.dma_sparse,
+            )
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn map_prepared_video_scatter(
         &mut self,
         os: &mut dyn OsMemory,
@@ -3319,16 +3361,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             |cur, phys, chunk| {
                 let dst_va = plan.va_aligned.checked_add(cur).ok_or(status::NO_MEMORY)?;
                 let seg_len = chunk.min(plan.map_len.saturating_sub(cur));
-                let st = engine.map_space_vram_with_flags(
-                    plan.gpu,
-                    plan.space_pdb,
-                    dst_va,
-                    phys,
-                    seg_len,
-                    kind,
-                    read_only,
-                    volatile,
-                    plan.dma_sparse,
+                let st = Self::map_video_extent(
+                    engine, plan, dst_va, phys, seg_len, kind, read_only, volatile,
                 );
                 if st == status::OK {
                     mapped_bytes = mapped_bytes.saturating_add(chunk);

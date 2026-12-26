@@ -21678,6 +21678,8 @@ mod pr10_tests {
         disp_bind_calls: Vec<(u32, u32, u32, u32)>,
         /// Values stored at the instance block's address limit (0x208).
         address_limits: Vec<u64>,
+        allow_peer_vram: bool,
+        peer_vram_maps: Vec<(u32, u32, u64, u64, u64)>,
     }
 
     impl TestEngine {
@@ -22045,6 +22047,26 @@ mod pr10_tests {
                 .push((gpu, pdb_phys, va, vram_phys, pte_kind, read_only, volatile));
             status::OK
         }
+        fn can_map_peer_vram(&self, gpu: u32, phys_gpu: u32) -> bool {
+            self.allow_peer_vram && gpu != phys_gpu
+        }
+        fn map_space_peer_vram_with_flags(
+            &mut self,
+            gpu: u32,
+            phys_gpu: u32,
+            pdb_phys: u64,
+            va: u64,
+            _vram_phys: u64,
+            size: u64,
+            _pte_kind: u8,
+            _read_only: bool,
+            _volatile: bool,
+            _restore_sparse: bool,
+        ) -> nv_rs_abi::NvStatus {
+            self.peer_vram_maps
+                .push((gpu, phys_gpu, pdb_phys, va, size));
+            status::OK
+        }
         fn unmap_default_vram_checked(
             &mut self,
             gpu: u32,
@@ -22223,6 +22245,106 @@ mod pr10_tests {
             top[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
         }
         run_escape(node, os, eng, who, escape::RM_ALLOC, &mut top, params)
+    }
+
+    #[test]
+    fn map_memory_dma_peer_vram_respects_engine_capability() {
+        let mut node = shared_dir_node(2, false);
+        let gpu0 = v100(0).card.gpu_id;
+        let gpu1 = v100(1).card.gpu_id + 0x100;
+        let user = caller(99, false, 0b11);
+        let client = root(&mut node, &user);
+        let (mut os, mut writes) = (NoOs, UserWrites::default());
+        let mut run = |node: &mut Node,
+                       eng: &mut dyn Engine,
+                       escape: u32,
+                       top: &mut [u8],
+                       params: &mut [u8]| {
+            let call = Call {
+                caller: user,
+                escape,
+                control_node: true,
+            };
+            assert_eq!(
+                node.execute_full(&mut os, eng, &call, top, params, &mut [], &mut writes),
+                0
+            );
+        };
+        let mut dev0 = device_block(client).to_vec();
+        dev0[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let mut dev1 = device_block(client).to_vec();
+        dev1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let objects: [(u32, u32, u32, Vec<u8>); 4] = [
+            (client, 0x201, CLASS_DEVICE, dev0),
+            (client, 0x301, CLASS_DEVICE, dev1),
+            (0x201, 0x202, 0x70, vec![0u8; 24]),
+            (0x301, 0x303, memory::CLASS_VIDEO, {
+                let mut p = vec![0u8; memory::PARAMS];
+                p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+                p[64..72].copy_from_slice(&0x0001_0000u64.to_le_bytes());
+                p
+            }),
+        ];
+        for (parent, handle, class, mut params) in objects {
+            let mut top = [0u8; 48];
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[4..8].copy_from_slice(&parent.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            top[12..16].copy_from_slice(&class.to_le_bytes());
+            top[16..24].copy_from_slice(&1u64.to_le_bytes());
+            top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            run(
+                &mut node,
+                &mut NoEngine,
+                escape::RM_ALLOC,
+                &mut top,
+                &mut params,
+            );
+            assert_eq!(word(&top, 40), 0, "alloc {handle:#x}");
+        }
+        let build_map = || {
+            let mut top = [0u8; 0x40];
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[4..8].copy_from_slice(&0x201u32.to_le_bytes());
+            top[8..12].copy_from_slice(&0x202u32.to_le_bytes());
+            top[12..16].copy_from_slice(&0x303u32.to_le_bytes());
+            top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+            top[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+            top[0x30..0x38].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+            top
+        };
+        // Default Engine (can_map_peer_vram == false) still rejects cross-GPU Backing::Video.
+        let mut top = build_map();
+        run(&mut node, &mut NoEngine, 0x57, &mut top, &mut []);
+        assert_eq!(word(&top, 0x38), status::NOT_SUPPORTED.0);
+
+        // Engine with direct peer BAR1 capability routes to map_space_peer_vram_with_flags.
+        let mut eng = TestEngine {
+            allow_peer_vram: true,
+            ..TestEngine::default()
+        };
+        let mut top = build_map();
+        run(&mut node, &mut eng, 0x57, &mut top, &mut []);
+        assert_eq!(word(&top, 0x38), status::OK.0);
+        assert_eq!(eng.peer_vram_maps, [(gpu0, gpu1, 0, 0x2_0000_0000, 0x1000)]);
+        let rec = node
+            .classes
+            .find_dma_map(client, 0x202, 0x303, 0x2_0000_0000)
+            .expect("peer DMA record");
+        assert_eq!(rec.gpu, gpu0);
+        assert_eq!(rec.phys_gpu, gpu1);
+
+        // Unmapping retires PTEs on gpu0 (not phys_gpu).
+        let mut unmap = [0u8; 48];
+        unmap[0..4].copy_from_slice(&client.to_le_bytes());
+        unmap[4..8].copy_from_slice(&0x201u32.to_le_bytes());
+        unmap[8..12].copy_from_slice(&0x202u32.to_le_bytes());
+        unmap[12..16].copy_from_slice(&0x303u32.to_le_bytes());
+        unmap[0x18..0x20].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        unmap[0x20..0x28].copy_from_slice(&0x1000u64.to_le_bytes());
+        run(&mut node, &mut eng, 0x58, &mut unmap, &mut []);
+        assert_eq!(word(&unmap, 0x28), status::OK.0);
+        assert_eq!(eng.unmaps, [(gpu0, 0, 0x2_0000_0000, 0x1000)]);
     }
 
     #[test]

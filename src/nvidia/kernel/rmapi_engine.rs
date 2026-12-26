@@ -4111,7 +4111,7 @@ impl LiveEngine {
 
     fn nvd17_v1_pte_with_flags(
         addr: u64,
-        sysmem: bool,
+        aperture: mmu_v1::PteAperture,
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
@@ -4124,11 +4124,7 @@ impl LiveEngine {
             phys_addr: addr,
             peer_id: 0,
             volatile,
-            aperture: if sysmem {
-                mmu_v1::PteAperture::SysMemCoh
-            } else {
-                mmu_v1::PteAperture::VideoMemory
-            },
+            aperture,
             lock: false,
             kind: pte_kind,
             comptagline: 0,
@@ -4138,7 +4134,12 @@ impl LiveEngine {
     }
 
     fn nvd17_v1_pte(addr: u64, sysmem: bool) -> u64 {
-        Self::nvd17_v1_pte_with_flags(addr, sysmem, mmu_v1::NV_MMU_PTE_KIND_PITCH, false, sysmem)
+        let aperture = if sysmem {
+            mmu_v1::PteAperture::SysMemCoh
+        } else {
+            mmu_v1::PteAperture::VideoMemory
+        };
+        Self::nvd17_v1_pte_with_flags(addr, aperture, mmu_v1::NV_MMU_PTE_KIND_PITCH, false, sysmem)
     }
 
     fn maxwell_v1_sparse_pte(&self) -> Result<u64, NvStatus> {
@@ -4197,7 +4198,7 @@ impl LiveEngine {
         pdb: u64,
         va_base: u64,
         page_count: u64,
-        sysmem: bool,
+        aperture: mmu_v1::PteAperture,
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
@@ -4271,7 +4272,7 @@ impl LiveEngine {
             for i in 0..chunk_len {
                 let pte = Self::nvd17_v1_pte_with_flags(
                     slice[written as usize],
-                    sysmem,
+                    aperture,
                     pte_kind,
                     read_only,
                     volatile,
@@ -5529,7 +5530,7 @@ impl LiveEngine {
                 pdb,
                 va_base,
                 page_count,
-                true,
+                mmu_v1::PteAperture::SysMemCoh,
                 pte_kind,
                 read_only,
                 volatile,
@@ -5787,7 +5788,7 @@ impl LiveEngine {
                 pdb,
                 va_base,
                 page_count,
-                true,
+                mmu_v1::PteAperture::SysMemCoh,
                 mmu_v1::NV_MMU_PTE_KIND_PITCH,
                 read_only,
                 volatile,
@@ -6755,7 +6756,7 @@ impl LiveEngine {
                 pdb,
                 va_base,
                 page_count,
-                false,
+                mmu_v1::PteAperture::VideoMemory,
                 pte_kind,
                 read_only,
                 volatile,
@@ -6860,7 +6861,7 @@ impl LiveEngine {
                 pdb,
                 va_base,
                 page_count,
-                false,
+                mmu_v1::PteAperture::VideoMemory,
                 pte_kind,
                 read_only,
                 volatile,
@@ -6888,6 +6889,104 @@ impl LiveEngine {
         } else {
             Err(st)
         }
+    }
+
+    /// Maps a peer GPU's PCIe BAR1 MMIO window `[peer_bus, peer_bus + size)` into `pde3`
+    /// using non-coherent, volatile pitch PTEs so SM/CE accesses do not issue coherent snoops.
+    #[inline(never)]
+    pub fn map_peer_bar1_in_pdb_full(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        peer_bus: u64,
+        size: u64,
+        read_only: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        let page_count = size.div_ceil(0x1000);
+        if page_count == 0 {
+            return status::OK;
+        }
+        if (va_base & 0xfff) != 0 || (peer_bus & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if self.arch_mode.is_maxwell() {
+            const MMU_V1_PEER_BUS_LIMIT: u64 = 1u64 << 40;
+            let pdb = match self.resolve_v1_target_pdb(pde3) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            if peer_bus
+                .checked_add(span)
+                .is_none_or(|end| end > MMU_V1_PEER_BUS_LIMIT)
+            {
+                return status::INVALID_ARGUMENT;
+            }
+            return self.map_v1_in_pdb(
+                pdb,
+                va_base,
+                page_count,
+                mmu_v1::PteAperture::SysMemNcoh,
+                mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                read_only,
+                true,
+                restore_sparse,
+                |page| Ok(peer_bus + page * 0x1000),
+            );
+        }
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        if va_base
+            .checked_add(span)
+            .is_none_or(|end| end > nv_rs_core::mmu::v2_map::VA_LIMIT)
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        if peer_bus
+            .checked_add(span)
+            .is_none_or(|end| end > nv_rs_core::mmu::v2_map::SYSMEM_PHYS_LIMIT)
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        let target_pdb = if pde3 != 0 {
+            pde3
+        } else {
+            let Some(pdb) = self.ensure_rm_default_pdb() else {
+                return status::NO_MEMORY;
+            };
+            pdb
+        };
+        let Ok(pages_usize) = usize::try_from(page_count) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let prot = if read_only {
+            nv_rs_core::uvm::va_space::Protection::ReadOnly
+        } else {
+            nv_rs_core::uvm::va_space::Protection::ReadWrite
+        };
+        self.map_ptes_in_pdb(
+            target_pdb,
+            &[(va_base, page_count)],
+            pages_usize,
+            restore_sparse,
+            |_, page| {
+                nv_rs_core::uvm::mmu_v2::make_pte_sys_non_coherent_4k_kind(
+                    peer_bus + page * 0x1000,
+                    prot,
+                    false,
+                    nv_rs_core::uvm::mmu_v2::PTE_KIND_PITCH,
+                )
+            },
+        )
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
@@ -16913,6 +17012,71 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn can_map_peer_vram(&self, gpu: u32, phys_gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if gpu == 0 || phys_gpu == 0 || gpu == phys_gpu {
+                return false;
+            }
+            if !unsafe { crate::rmapi_node::pcie_p2p_allowed(gpu, phys_gpu) } {
+                return false;
+            }
+            (unsafe { crate::rmapi_node::direct_bar1_p2p_requested() })
+                || crate::rmapi_node::lacks_p2p_mailbox(gpu)
+                || crate::rmapi_node::lacks_p2p_mailbox(phys_gpu)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, phys_gpu);
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_peer_vram_with_flags(
+        &mut self,
+        gpu: u32,
+        phys_gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        _pte_kind: u8,
+        read_only: bool,
+        _volatile: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if size == 0 {
+                return status::OK;
+            }
+            let Some(bus) =
+                (unsafe { crate::rmapi_node::direct_peer_bar1_bus(gpu, phys_gpu, vram_phys, size) })
+            else {
+                return status::NOT_SUPPORTED;
+            };
+            let Some(e) = self.by_gpu_mut(gpu) else {
+                return status::NOT_SUPPORTED;
+            };
+            e.map_peer_bar1_in_pdb_full(pdb_phys, va, bus, size, read_only, restore_sparse)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (
+                gpu,
+                phys_gpu,
+                pdb_phys,
+                va,
+                vram_phys,
+                size,
+                read_only,
+                restore_sparse,
+            );
+            status::NOT_SUPPORTED
+        }
+    }
+
     fn clear_last_map_unconfirmed(&mut self, gpu: u32) {
         if let Some(e) = self.by_gpu_mut(gpu) {
             e.clear_last_map_unconfirmed(gpu);
@@ -17898,6 +18062,26 @@ mod tests {
         pool.teardown_p2p_mailbox(A, B);
         assert_eq!(pool.peer_id_for(A, B), None);
         assert_eq!(pool.direct_peer_bar1_dma(A, B, 0, 0x1000), None);
+    }
+
+    #[test]
+    fn nvd17_v1_peer_bar1_pte_uses_non_coherent_volatile_pitch() {
+        let bus = 0x0000_0000_c040_1000u64;
+        let pte = LiveEngine::nvd17_v1_pte_with_flags(
+            bus,
+            mmu_v1::PteAperture::SysMemNcoh,
+            mmu_v1::NV_MMU_PTE_KIND_PITCH,
+            false,
+            true,
+        );
+        let decoded = mmu_v1::decode_pte(pte);
+        assert!(decoded.valid);
+        assert!(!decoded.read_only);
+        assert!(decoded.volatile);
+        assert_eq!(decoded.aperture, mmu_v1::PteAperture::SysMemNcoh);
+        assert_eq!(decoded.aperture as u8, 3);
+        assert_eq!(decoded.kind, mmu_v1::NV_MMU_PTE_KIND_PITCH);
+        assert_eq!(decoded.phys_addr, bus);
     }
 
     /// A mock PCI lease whose `NV_UFLUSH_*` registers (0x70000, 0x70010, 0x70004) read

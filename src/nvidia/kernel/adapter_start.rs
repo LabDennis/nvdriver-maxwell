@@ -3894,11 +3894,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
-        unsafe extern "C" {
-            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
-            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
-            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
-        }
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
         // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
@@ -4302,7 +4297,9 @@ fn read_gm107_die_identity(
     if nv_rs_core::gpu::hbm_clock::is_bus_error(subsys) {
         return Err(-5);
     }
-    let dsn = unsafe { nv_rs_pci_dsn(pci) };
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
     let silicon_uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| {
         u32::try_from(off).ok().and_then(|o| guard.read(o).ok())
     })
@@ -4388,6 +4385,7 @@ const EMPTY_GM107_FAN_SLOT: Gm107FanRecoverySlot = Gm107FanRecoverySlot {
 #[cfg(not(nv_rs_edu_guest))]
 struct Gm107FanRecoveryTable(core::cell::UnsafeCell<[Gm107FanRecoverySlot; 32]>);
 #[cfg(not(nv_rs_edu_guest))]
+// SAFETY: All access to the inner array is serialized by `GM107_FAN_LOCK`.
 unsafe impl Sync for Gm107FanRecoveryTable {}
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4429,12 +4427,14 @@ impl Drop for Gm107FanLockGuard {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn gm107_fan_module_get() -> bool {
+    // SAFETY: Calls into module-lifetime FFI helpers; `nv_rs_gpu_module_get` only runs after `init_committed`.
     unsafe { nv_rs_gpu_module_init_committed() && nv_rs_gpu_module_get() }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn gm107_fan_module_put() {
+    // SAFETY: Balances one prior successful `gm107_fan_module_get` pin held by the caller's slot.
     unsafe { nv_rs_gpu_module_put() }
 }
 
@@ -4442,6 +4442,7 @@ fn gm107_fan_module_put() {
 fn gm107_fan_release_reserved(slot_idx: usize) {
     let was_pinned = {
         let _lock = Gm107FanLockGuard::lock();
+        // SAFETY: `GM107_FAN_LOCK` serializes exclusive access; `slot_idx < 32` was reserved by this session.
         let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
         let pinned = slots[slot_idx].module_pinned;
         slots[slot_idx] = EMPTY_GM107_FAN_SLOT;
@@ -4459,21 +4460,14 @@ fn gm107_fan_retain_pending(
     saved: &nv_rs_core::gpu::gm107_fan::SavedK2200Fan,
 ) {
     use core::sync::atomic::Ordering;
-    if gm107_fan_module_get() {
-        {
-            let _lock = Gm107FanLockGuard::lock();
-            let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
-            slots[slot_idx].pending = true;
-            slots[slot_idx].module_pinned = true;
-            slots[slot_idx].saved = Some(*saved);
-        }
-        GM107_FAN_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
-    } else {
-        // Module is already exiting (MODULE_STATE_GOING); release slot instead of leaking it.
+    {
         let _lock = Gm107FanLockGuard::lock();
+        // SAFETY: `GM107_FAN_LOCK` serializes exclusive access; `slot_idx < 32` holds the pre-acquired pin.
         let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
-        slots[slot_idx] = EMPTY_GM107_FAN_SLOT;
+        slots[slot_idx].pending = true;
+        slots[slot_idx].saved = Some(*saved);
     }
+    GM107_FAN_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4490,8 +4484,11 @@ fn gm107_fan_has_pending_candidate(
     let Ok(boot) = lease.boot() else {
         return true;
     };
-    let dsn = unsafe { nv_rs_pci_dsn(pci) };
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
     let _lock = Gm107FanLockGuard::lock();
+    // SAFETY: `GM107_FAN_LOCK` prevents concurrent mutation while inspecting `GM107_FAN_RECOVERY`.
     let slots = unsafe { &*GM107_FAN_RECOVERY.0.get() };
     slots.iter().any(|slot| {
         slot.occupied
@@ -4528,7 +4525,7 @@ fn init_gm107_fan(
     let Ok((ident, subsys)) =
         read_gm107_die_identity(pci, lease, &mut guard, pci_device).map(|id| (id, id.subsys))
     else {
-        return Err(-5);
+        return if has_pending { Err(-5) } else { Ok(None) };
     };
     // Skip genuinely unsupported boards only after subsystem ID read succeeded without PRI fault.
     if subsys != nv_rs_core::gpu::gm107_fan::K2200_SUBSYSTEM_ID {
@@ -4537,6 +4534,7 @@ fn init_gm107_fan(
     if has_pending {
         let pending_entry = {
             let _lock = Gm107FanLockGuard::lock();
+            // SAFETY: `GM107_FAN_LOCK` serializes exclusive mutable access to `GM107_FAN_RECOVERY`.
             let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
             let mut found = None;
             let mut busy = false;
@@ -4578,9 +4576,11 @@ fn init_gm107_fan(
             if failed {
                 {
                     let _lock = Gm107FanLockGuard::lock();
+                    // SAFETY: `GM107_FAN_LOCK` serializes exclusive access; `idx` came from the table enumeration above.
                     let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
                     slots[idx].in_recovery = false;
                 }
+                // SAFETY: `pci` is the live PCI device token for this open GPU lease.
                 unsafe {
                     nv_rs_bringup_note(
                         pci,
@@ -4592,6 +4592,7 @@ fn init_gm107_fan(
             }
             let was_pinned = {
                 let _lock = Gm107FanLockGuard::lock();
+                // SAFETY: `GM107_FAN_LOCK` serializes exclusive access; `idx` came from the table enumeration above.
                 let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
                 let pinned = slots[idx].module_pinned;
                 slots[idx] = EMPTY_GM107_FAN_SLOT;
@@ -4601,28 +4602,35 @@ fn init_gm107_fan(
             if was_pinned {
                 gm107_fan_module_put();
             }
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_GM107_FAN_RESTORE, retained.orig_duty_raw);
             }
             if !fan_auto {
                 return Ok(None);
             }
+            // SAFETY: Caller holds the runtime park session for `lease`; BAR0 remains mapped until guard drop.
             guard = unsafe { lease.lock_register_io() }?;
         }
     }
     if !fan_auto {
         return Ok(None);
     }
+    // No pending recovery debt remains for this die; skip optional fan control gracefully
+    // if the card lacks a unique identifier or the module is not accepting pins.
     if !gm107_die_has_unique_id(&ident) {
-        return Err(-5);
+        return Ok(None);
     }
-    // Pre-reserve a recovery slot BEFORE capturing or modifying hardware, without self-pinning
-    // healthy runtime sessions so direct `rmmod nvidia_rs` continues to work.
-    if !unsafe { nv_rs_gpu_module_init_committed() } {
-        return Err(-19);
+    // Pre-reserve a recovery slot and one THIS_MODULE pin BEFORE capturing or modifying hardware,
+    // matching `RETAINED_GV100_RECOVERY`. On every opened DMA-owning GPU `pci_adapter.c`
+    // (`p->dma_module_pin`) already pins `THIS_MODULE` until explicit PCI unbind, and pre-pinning
+    // guarantees rollback ownership survives teardown even if unload races with a restore error.
+    if !gm107_fan_module_get() {
+        return Ok(None);
     }
     let slot_idx = {
         let _lock = Gm107FanLockGuard::lock();
+        // SAFETY: `GM107_FAN_LOCK` serializes exclusive mutable access to `GM107_FAN_RECOVERY`.
         let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
         let mut free_idx = None;
         let mut duplicate = false;
@@ -4650,7 +4658,7 @@ fn init_gm107_fan(
                 occupied: true,
                 pending: false,
                 in_recovery: false,
-                module_pinned: false,
+                module_pinned: true,
                 ident: stored_ident,
                 saved: None,
             };
@@ -4658,7 +4666,18 @@ fn init_gm107_fan(
         } else {
             Err(-28)
         }
-    }?;
+    };
+    let slot_idx = match slot_idx {
+        Ok(idx) => idx,
+        Err(-28) => {
+            gm107_fan_module_put();
+            return Ok(None);
+        }
+        Err(err) => {
+            gm107_fan_module_put();
+            return Err(err);
+        }
+    };
     let Some(saved) =
         nv_rs_core::gpu::gm107_fan::capture_k2200_fan(&mut guard, pci_device, subsys, false)
     else {
@@ -4815,6 +4834,7 @@ const EMPTY_GM107_CG_SLOT: Gm107CgRecoverySlot = Gm107CgRecoverySlot {
 #[cfg(not(nv_rs_edu_guest))]
 struct Gm107CgRecoveryTable(core::cell::UnsafeCell<[Gm107CgRecoverySlot; 32]>);
 #[cfg(not(nv_rs_edu_guest))]
+// SAFETY: All access to the inner array is serialized by `GM107_CG_LOCK`.
 unsafe impl Sync for Gm107CgRecoveryTable {}
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4855,12 +4875,14 @@ impl Drop for Gm107CgLockGuard {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn gm107_cg_module_get() -> bool {
+    // SAFETY: Calls into module-lifetime FFI helpers; `nv_rs_gpu_module_get` only runs after `init_committed`.
     unsafe { nv_rs_gpu_module_init_committed() && nv_rs_gpu_module_get() }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn gm107_cg_module_put() {
+    // SAFETY: Balances one prior successful `gm107_cg_module_get` pin held by the caller's slot.
     unsafe { nv_rs_gpu_module_put() }
 }
 
@@ -4869,6 +4891,7 @@ fn gm107_cg_release_reserved(slot_idx: usize) {
     let mut old_vec = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
     let was_pinned = {
         let _lock = Gm107CgLockGuard::lock();
+        // SAFETY: `GM107_CG_LOCK` serializes exclusive access; `slot_idx < 32` was reserved by this session.
         let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
         old_vec.0 =
             core::mem::replace(&mut slots[slot_idx].saved, crate::kernel_vec::KernelVec::new());
@@ -4895,37 +4918,16 @@ fn gm107_cg_retain_pending(
     keep: usize,
 ) {
     use core::sync::atomic::Ordering;
-    if gm107_cg_module_get() {
-        {
-            let _lock = Gm107CgLockGuard::lock();
-            let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
-            slots[slot_idx].saved =
-                core::mem::replace(&mut saved.0, crate::kernel_vec::KernelVec::new());
-            slots[slot_idx].saved_len = keep;
-            slots[slot_idx].pending = true;
-            slots[slot_idx].module_pinned = true;
-        }
-        GM107_CG_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
-    } else {
-        // Module is already exiting (MODULE_STATE_GOING); release slot and free buffer outside lock.
-        let mut old_vec = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
-        {
-            let _lock = Gm107CgLockGuard::lock();
-            let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
-            old_vec.0 = core::mem::replace(
-                &mut slots[slot_idx].saved,
-                crate::kernel_vec::KernelVec::new(),
-            );
-            slots[slot_idx].occupied = false;
-            slots[slot_idx].pending = false;
-            slots[slot_idx].in_recovery = false;
-            slots[slot_idx].module_pinned = false;
-            slots[slot_idx].ident = EMPTY_GM107_DIE_IDENTITY;
-            slots[slot_idx].saved_len = 0;
-        }
-        drop(old_vec);
-        drop(saved);
+    {
+        let _lock = Gm107CgLockGuard::lock();
+        // SAFETY: `GM107_CG_LOCK` serializes exclusive access; `slot_idx < 32` holds the pre-acquired pin.
+        let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
+        slots[slot_idx].saved =
+            core::mem::replace(&mut saved.0, crate::kernel_vec::KernelVec::new());
+        slots[slot_idx].saved_len = keep;
+        slots[slot_idx].pending = true;
     }
+    GM107_CG_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4942,8 +4944,11 @@ fn gm107_cg_has_pending_candidate(
     let Ok(boot) = lease.boot() else {
         return true;
     };
-    let dsn = unsafe { nv_rs_pci_dsn(pci) };
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
     let _lock = Gm107CgLockGuard::lock();
+    // SAFETY: `GM107_CG_LOCK` prevents concurrent mutation while inspecting `GM107_CG_RECOVERY`.
     let slots = unsafe { &*GM107_CG_RECOVERY.0.get() };
     slots.iter().any(|slot| {
         slot.occupied
@@ -4977,11 +4982,12 @@ fn apply_gm107_cg(
         }
     };
     let Ok(ident) = read_gm107_die_identity(pci, lease, &mut guard, pci_device) else {
-        return Err(-5);
+        return if has_pending { Err(-5) } else { Ok(None) };
     };
     if has_pending {
         let pending_entry = {
             let _lock = Gm107CgLockGuard::lock();
+            // SAFETY: `GM107_CG_LOCK` serializes exclusive mutable access to `GM107_CG_RECOVERY`.
             let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
             let mut found = None;
             let mut busy = false;
@@ -5067,8 +5073,10 @@ fn apply_gm107_cg(
     if !mode.writes_hardware() {
         return Ok(None);
     }
+    // No pending recovery debt remains for this die; skip optional clock gating gracefully
+    // if the card lacks a unique identifier or the module is not accepting pins.
     if !gm107_die_has_unique_id(&ident) {
-        return Err(-5);
+        return Ok(None);
     }
     drop(guard);
     // Allocate the save buffer BEFORE reserving a recovery slot.
@@ -5081,13 +5089,16 @@ fn apply_gm107_cg(
             return Err(-12);
         }
     }
-    // Pre-reserve a recovery slot BEFORE any CG register write, without self-pinning
-    // healthy runtime sessions so direct `rmmod nvidia_rs` continues to work.
-    if !unsafe { nv_rs_gpu_module_init_committed() } {
-        return Err(-19);
+    // Pre-reserve a recovery slot and one THIS_MODULE pin BEFORE any CG register write,
+    // matching `RETAINED_GV100_RECOVERY`. On every opened DMA-owning GPU `pci_adapter.c`
+    // (`p->dma_module_pin`) already pins `THIS_MODULE` until explicit PCI unbind, and pre-pinning
+    // guarantees rollback ownership survives teardown even if unload races with a restore error.
+    if !gm107_cg_module_get() {
+        return Ok(None);
     }
     let slot_idx = {
         let _lock = Gm107CgLockGuard::lock();
+        // SAFETY: `GM107_CG_LOCK` serializes exclusive mutable access to `GM107_CG_RECOVERY`.
         let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
         let mut free_idx = None;
         let mut duplicate = false;
@@ -5114,14 +5125,25 @@ fn apply_gm107_cg(
             slots[idx].occupied = true;
             slots[idx].pending = false;
             slots[idx].in_recovery = false;
-            slots[idx].module_pinned = false;
+            slots[idx].module_pinned = true;
             slots[idx].ident = stored_ident;
             slots[idx].saved_len = 0;
             Ok(idx)
         } else {
             Err(-28)
         }
-    }?;
+    };
+    let slot_idx = match slot_idx {
+        Ok(idx) => idx,
+        Err(-28) => {
+            gm107_cg_module_put();
+            return Ok(None);
+        }
+        Err(err) => {
+            gm107_cg_module_put();
+            return Err(err);
+        }
+    };
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(g) => g,
         Err(err) => {
@@ -5213,6 +5235,7 @@ const EMPTY_GM107_GDDR5_SLOT: Gm107Gddr5RecoverySlot = Gm107Gddr5RecoverySlot {
 #[cfg(not(nv_rs_edu_guest))]
 struct Gm107Gddr5RecoveryTable(core::cell::UnsafeCell<[Gm107Gddr5RecoverySlot; 32]>);
 #[cfg(not(nv_rs_edu_guest))]
+// SAFETY: All access to the inner array is serialized by `GM107_GDDR5_LOCK`.
 unsafe impl Sync for Gm107Gddr5RecoveryTable {}
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5254,12 +5277,14 @@ impl Drop for Gm107Gddr5LockGuard {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn gm107_gddr5_module_get() -> bool {
+    // SAFETY: Calls into module-lifetime FFI helpers; `nv_rs_gpu_module_get` only runs after `init_committed`.
     unsafe { nv_rs_gpu_module_init_committed() && nv_rs_gpu_module_get() }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn gm107_gddr5_module_put() {
+    // SAFETY: Balances one prior successful `gm107_gddr5_module_get` pin held by the caller's slot.
     unsafe { nv_rs_gpu_module_put() }
 }
 
@@ -5267,6 +5292,7 @@ fn gm107_gddr5_module_put() {
 fn gm107_gddr5_release_reserved(slot_idx: usize) {
     let was_pinned = {
         let _lock = Gm107Gddr5LockGuard::lock();
+        // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive access; `slot_idx < 32` was reserved by this session.
         let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
         let pinned = slots[slot_idx].module_pinned;
         slots[slot_idx] = EMPTY_GM107_GDDR5_SLOT;
@@ -5277,6 +5303,11 @@ fn gm107_gddr5_release_reserved(slot_idx: usize) {
     }
 }
 
+/// Keeps the pre-acquired `THIS_MODULE` pin and baseline snapshot until a later
+/// bind/open of the same die successfully replays `restore_gm107_gddr5` and
+/// releases the pin (`rmmod` returns `-EBUSY` until then; `pci_driver.remove`
+/// returns `void` and logs the teardown error via `dev_err`). Matches
+/// `RETAINED_GV100_RECOVERY` / `RETAINED_GP100_HBM_RECOVERY`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn gm107_gddr5_retain_pending(
@@ -5284,21 +5315,14 @@ fn gm107_gddr5_retain_pending(
     snap: &nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
 ) {
     use core::sync::atomic::Ordering;
-    if gm107_gddr5_module_get() {
-        {
-            let _lock = Gm107Gddr5LockGuard::lock();
-            let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
-            slots[slot_idx].pending = true;
-            slots[slot_idx].module_pinned = true;
-            slots[slot_idx].saved = Some(*snap);
-        }
-        GM107_GDDR5_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
-    } else {
-        // Module is already exiting (MODULE_STATE_GOING); release slot instead of leaking it.
+    {
         let _lock = Gm107Gddr5LockGuard::lock();
+        // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive access; `slot_idx < 32` holds the pre-acquired pin.
         let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
-        slots[slot_idx] = EMPTY_GM107_GDDR5_SLOT;
+        slots[slot_idx].pending = true;
+        slots[slot_idx].saved = Some(*snap);
     }
+    GM107_GDDR5_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5315,8 +5339,11 @@ fn gm107_gddr5_has_pending_candidate(
     let Ok(boot) = lease.boot() else {
         return true;
     };
-    let dsn = unsafe { nv_rs_pci_dsn(pci) };
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
     let _lock = Gm107Gddr5LockGuard::lock();
+    // SAFETY: `GM107_GDDR5_LOCK` prevents concurrent mutation while inspecting `GM107_GDDR5_RECOVERY`.
     let slots = unsafe { &*GM107_GDDR5_RECOVERY.0.get() };
     slots.iter().any(|slot| {
         slot.occupied
@@ -5355,7 +5382,7 @@ fn apply_gm107_gddr5_timings(
     let Ok((ident, subsys)) =
         read_gm107_die_identity(pci, lease, &mut guard, pci_device).map(|id| (id, id.subsys))
     else {
-        return Err(-5);
+        return if has_pending { Err(-5) } else { Ok(None) };
     };
     // Skip genuinely unsupported boards only after subsystem ID read succeeded without PRI fault.
     if subsys != g5::K2200_SUBSYSTEM_ID {
@@ -5364,6 +5391,7 @@ fn apply_gm107_gddr5_timings(
     if has_pending {
         let pending_entry = {
             let _lock = Gm107Gddr5LockGuard::lock();
+            // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive mutable access to `GM107_GDDR5_RECOVERY`.
             let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
             let mut found = None;
             let mut busy = false;
@@ -5435,16 +5463,21 @@ fn apply_gm107_gddr5_timings(
     if !profile.writes_hardware() {
         return Ok(None);
     }
+    // No pending recovery debt remains for this die; skip optional timing tuning gracefully
+    // if the card lacks a unique identifier or the module is not accepting pins.
     if !gm107_die_has_unique_id(&ident) {
-        return Err(-5);
+        return Ok(None);
     }
-    // Pre-reserve a recovery slot BEFORE any FBPA timing write, without self-pinning
-    // healthy runtime sessions so direct `rmmod nvidia_rs` continues to work.
-    if !unsafe { nv_rs_gpu_module_init_committed() } {
-        return Err(-19);
+    // Pre-reserve a recovery slot and one THIS_MODULE pin BEFORE any FBPA timing write,
+    // matching `RETAINED_GV100_RECOVERY`. On every opened DMA-owning GPU `pci_adapter.c`
+    // (`p->dma_module_pin`) already pins `THIS_MODULE` until explicit PCI unbind, and pre-pinning
+    // guarantees rollback ownership survives teardown even if unload races with a restore error.
+    if !gm107_gddr5_module_get() {
+        return Ok(None);
     }
     let slot_idx = {
         let _lock = Gm107Gddr5LockGuard::lock();
+        // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive mutable access to `GM107_GDDR5_RECOVERY`.
         let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
         let mut free_idx = None;
         let mut duplicate = false;
@@ -5472,7 +5505,7 @@ fn apply_gm107_gddr5_timings(
                 occupied: true,
                 pending: false,
                 in_recovery: false,
-                module_pinned: false,
+                module_pinned: true,
                 ident: stored_ident,
                 saved: None,
             };
@@ -5480,7 +5513,18 @@ fn apply_gm107_gddr5_timings(
         } else {
             Err(-28)
         }
-    }?;
+    };
+    let slot_idx = match slot_idx {
+        Ok(idx) => idx,
+        Err(-28) => {
+            gm107_gddr5_module_put();
+            return Ok(None);
+        }
+        Err(err) => {
+            gm107_gddr5_module_put();
+            return Err(err);
+        }
+    };
     let res = g5::apply_gm107_gddr5(&mut guard, pci_device, subsys, profile);
     drop(guard);
     match res {
@@ -5625,7 +5669,8 @@ unsafe fn run_legacy_runtime_park_session(
         } else {
             #[cfg(not(nv_rs_edu_guest))]
             let (mut gm107_fan_saved, gm107_fan_err) = if profile.id == ChipId::Gm107 {
-                match init_gm107_fan(pci, lease, pci_device, nv_rs_gm107_fan_auto()) {
+                // SAFETY: Caller holds the runtime park session; `nv_rs_gm107_fan_auto` reads a module parameter.
+                match init_gm107_fan(pci, lease, pci_device, unsafe { nv_rs_gm107_fan_auto() }) {
                     Ok(saved) => (saved, None),
                     Err(err) => (None, Some(err)),
                 }
@@ -5638,11 +5683,15 @@ unsafe fn run_legacy_runtime_park_session(
                 park_err = Some(err);
             } else {
                 loop {
-                    match nv_rs_runtime_park_wait(pci) {
+                    // SAFETY: Caller holds the runtime park session for live `pci`; wait drops/reacquires the RM API lock.
+                    match unsafe { nv_rs_runtime_park_wait(pci) } {
                         0 => break,
                         1 => {
-                            nv_rs_runtime_gr_reset_complete(pci, -95);
-                            crate::rmapi_engine::notify_gr_reset_complete(pci);
+                            // SAFETY: `pci` is the live PCI device token for this parked runtime session.
+                            unsafe {
+                                nv_rs_runtime_gr_reset_complete(pci, -95);
+                                crate::rmapi_engine::notify_gr_reset_complete(pci);
+                            }
                         }
                         2 => {
                             let hw_power_mw = if let Some(session) = pmu_i2c.as_mut() {
@@ -5660,45 +5709,59 @@ unsafe fn run_legacy_runtime_park_session(
                             if let Some((saved, _)) = gm107_fan_saved.as_mut() {
                                 tick_gm107_fan(pci, lease, saved);
                             }
-                            crate::rmapi_node::update_live_telemetry(
-                                pci,
-                                0,
-                                None,
-                                hw_power_mw,
-                                None,
-                                false,
-                            );
-                            if pascal_ecc_mask != 0 {
-                                poll_and_publish_legacy_fbpa_ecc(
-                                    lease,
+                            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+                            unsafe {
+                                crate::rmapi_node::update_live_telemetry(
                                     pci,
-                                    pascal_ecc_mask,
+                                    0,
+                                    None,
+                                    hw_power_mw,
+                                    None,
+                                    false,
                                 );
                             }
+                            if pascal_ecc_mask != 0 {
+                                // SAFETY: `lease` keeps `pci` live and BAR0 mapped across runtime park.
+                                unsafe {
+                                    poll_and_publish_legacy_fbpa_ecc(
+                                        lease,
+                                        pci,
+                                        pascal_ecc_mask,
+                                    );
+                                }
+                            }
                             if k2200_gov.enabled {
-                                gm107_k2200_tick(
-                                    lease,
-                                    pci,
-                                    k2200_gov,
-                                    saved_k2200_clock,
-                                    saved_k2200_mclk,
-                                    saved_k2200_mclk_active,
-                                );
+                                // SAFETY: `lease` keeps `pci` live and BAR0 mapped across runtime park.
+                                unsafe {
+                                    gm107_k2200_tick(
+                                        lease,
+                                        pci,
+                                        k2200_gov,
+                                        saved_k2200_clock,
+                                        saved_k2200_mclk,
+                                        saved_k2200_mclk_active,
+                                    );
+                                }
                             }
                         }
-                        3 => nv_rs_runtime_hshub_complete(pci, -95),
+                        // SAFETY: `pci` is the live PCI device token for this parked runtime session.
+                        3 => unsafe { nv_rs_runtime_hshub_complete(pci, -95) },
                         4 => {
                             if k2200_gov.enabled {
-                                gm107_k2200_wake_if_idle(
-                                    lease,
-                                    pci,
-                                    k2200_gov,
-                                    saved_k2200_clock,
-                                    saved_k2200_mclk,
-                                    saved_k2200_mclk_active,
-                                );
+                                // SAFETY: `lease` keeps `pci` live and BAR0 mapped across runtime park.
+                                unsafe {
+                                    gm107_k2200_wake_if_idle(
+                                        lease,
+                                        pci,
+                                        k2200_gov,
+                                        saved_k2200_clock,
+                                        saved_k2200_mclk,
+                                        saved_k2200_mclk_active,
+                                    );
+                                }
                             }
-                            nv_rs_runtime_wake_complete(pci);
+                            // SAFETY: `pci` is the live PCI device token for this parked runtime session.
+                            unsafe { nv_rs_runtime_wake_complete(pci) };
                         }
                         rc => {
                             if rc < 0 {

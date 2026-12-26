@@ -4264,6 +4264,134 @@ impl LiveEngine {
         self.flush_bus();
     }
 
+    #[inline(never)]
+    fn maxwell_bind_internal_gr_object(&mut self, object: &GrObject) -> NvStatus {
+        if !self.active
+            || self.pci.is_null()
+            || object.external_space
+            || !self.arch_mode.is_maxwell()
+            || !self.nvd20_golden_ok
+            || self.gr_ctx_vram == 0
+        {
+            return status::OK;
+        }
+        let main_sz = self.gr_ctx_sizes[0].size;
+        if main_sz == 0 {
+            return status::OK;
+        }
+        let pdb_lo = self.pramin_read32(object.instance.address + 0x200);
+        let pdb_hi = self.pramin_read32(object.instance.address + 0x204);
+        let pdb = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+        if pdb == 0 || (pdb_lo & 0x3) != 0 {
+            return status::OK;
+        }
+        let (slot_idx, ctx_vram) = if let Some(idx) = self
+            .tsg_gr_ctxs
+            .iter()
+            .position(|s| s.active && s.group_id == object.group)
+        {
+            (idx, self.tsg_gr_ctxs.as_slice()[idx].vram)
+        } else if let Some(pos) = self
+            .tsg_gr_ctxs
+            .iter()
+            .position(|s| !s.active && s.vram != 0)
+            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active))
+        {
+            let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
+                self.tsg_gr_ctxs.as_slice()[pos].vram
+            } else {
+                match self.alloc_vram(main_sz, 0x1000) {
+                    Some(v) => v,
+                    None => return status::NO_MEMORY,
+                }
+            };
+            self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+            self.flush_bus();
+            self.nvd20_fresh_ctx_header(vram);
+            self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
+                active: true,
+                group_id: object.group,
+                vram,
+            };
+            (pos, vram)
+        } else {
+            if !self.tsg_gr_ctxs.reserve_one() {
+                return status::NO_MEMORY;
+            }
+            let Some(vram) = self.alloc_vram(main_sz, 0x1000) else {
+                return status::NO_MEMORY;
+            };
+            self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+            self.flush_bus();
+            self.nvd20_fresh_ctx_header(vram);
+            let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                active: true,
+                group_id: object.group,
+                vram,
+            });
+            (self.tsg_gr_ctxs.len() - 1, vram)
+        };
+        let Some((ctx_va, ctx_bytes)) = mmu_v1::maxwell_internal_gr_ctx_va(slot_idx, main_sz)
+        else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        let wfi_lo = ((ctx_va as u32) & !0xfff) | 0x4;
+        let wfi_hi = ((ctx_va >> 32) as u32) & 0xff;
+        let cur_lo = self.pramin_read32(object.instance.address + 0x210);
+        let cur_hi = self.pramin_read32(object.instance.address + 0x214);
+        let ramfc_ac = self.pramin_read32(object.instance.address + 0xac);
+        if cur_lo == wfi_lo && cur_hi == wfi_hi && (ramfc_ac & 0x1_0000) != 0 {
+            return status::OK;
+        }
+        let regions = [
+            (ctx_va, ctx_vram, ctx_bytes),
+            (
+                GOLDEN_BUNDLE_CB_VA,
+                self.bundle_cb_phys,
+                u64::from(NVD20_BUNDLE_SIZE),
+            ),
+            (
+                GOLDEN_PAGEPOOL_VA,
+                self.pagepool_phys,
+                NVD20_PAGEPOOL_SIZE,
+            ),
+            (
+                GOLDEN_ATTRIB_CB_VA,
+                self.attrib_cb_phys,
+                self.nvd20_attrib_bytes,
+            ),
+        ];
+        for (va, phys, bytes) in regions {
+            if phys == 0 || bytes == 0 {
+                continue;
+            }
+            let mut off = 0u64;
+            while off < bytes {
+                let Some((pt, idx)) = self.nvd17_v1_pt(pdb, va + off, true) else {
+                    return status::NO_MEMORY;
+                };
+                self.pramin_write64(pt + idx * 8, Self::nvd17_v1_pte(phys + off, false));
+                off += 0x1000;
+            }
+        }
+        self.flush_bus();
+        if !self.flush_tlb(pdb) {
+            return status::INVALID_STATE;
+        }
+        self.pramin_write32(object.instance.address + 0x210, wfi_lo);
+        self.pramin_write32(object.instance.address + 0x214, wfi_hi);
+        self.pramin_write32(object.instance.address + 0xac, ramfc_ac | 0x1_0000);
+        self.flush_bus();
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0082,
+                ((object.group & 0xffff) << 16) | (object.channel & 0xffff),
+            );
+        }
+        status::OK
+    }
+
     fn is_default_pdb(&self, pde3: u64) -> bool {
         self.rm_default_pdb != 0 && pde3 == self.rm_default_pdb
     }
@@ -12769,6 +12897,11 @@ impl Engine for LiveEngine {
             let rl_entries = self.runlist_entries;
             let bar1_base = self.rd32(0x2254);
             let bind_err = self.rd32(0x252c);
+            let sched_err = self.rd32(0x254c);
+            let pbdma_id = self.rd32(0x25a0);
+            let pbdma_intr0 = self.rd32(0x40108);
+            let pgraph_intr = self.rd32(0x40_0100);
+            let mmu_fault_id = self.rd32(0x259c);
             unsafe {
                 nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
                 nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
@@ -12777,6 +12910,11 @@ impl Engine for LiveEngine {
                 nv_rs_bringup_note(self.pci, 0x4c47_00e2, rl_entries);
                 nv_rs_bringup_note(self.pci, 0x4c47_00e3, bar1_base);
                 nv_rs_bringup_note(self.pci, 0x4c47_00e4, bind_err);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e5, sched_err);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e6, pbdma_id);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e7, pbdma_intr0);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e8, pgraph_intr);
+                nv_rs_bringup_note(self.pci, 0x4c47_00e9, mmu_fault_id);
             }
         }
         st
@@ -13080,8 +13218,8 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn gr_object_alloc(&mut self, _gpu: u32, _object: &GrObject) -> NvStatus {
-        status::OK
+    fn gr_object_alloc(&mut self, _gpu: u32, object: &GrObject) -> NvStatus {
+        self.maxwell_bind_internal_gr_object(object)
     }
 
     fn gr_object_free(&mut self, _gpu: u32, _object: &GrObject) {}

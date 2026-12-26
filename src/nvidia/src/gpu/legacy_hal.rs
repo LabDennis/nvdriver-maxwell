@@ -910,6 +910,48 @@ pub mod mmu_v1 {
         (MAXWELL_BAR1_IDENTITY_BASE, id_bytes, num_pdes)
     }
 
+    /// Base GPU virtual address for Maxwell internal-VA GR context buffers (960 GiB),
+    /// inside the 40-bit 1 TiB VA space and disjoint from user VAs and `GOLDEN_*_VA`.
+    pub const MAXWELL_GR_CTX_VA_BASE: u64 = 0xf0_0000_0000;
+
+    /// Computes `(ctx_va, ctx_bytes)` for a per-TSG Maxwell GR context slot inside
+    /// an internally-owned RM VA space. Returns `None` if `main_ctx_size == 0` or the
+    /// slot would overflow the 40-bit VA space.
+    pub const fn maxwell_internal_gr_ctx_va(
+        slot_idx: usize,
+        main_ctx_size: u64,
+    ) -> Option<(u64, u64)> {
+        if main_ctx_size == 0 {
+            return None;
+        }
+        let Some(sum) = main_ctx_size.checked_add(0xfff) else {
+            return None;
+        };
+        let ctx_bytes = sum & !0xfff;
+        let Some(mib_sum) = ctx_bytes.checked_add(0xf_ffff) else {
+            return None;
+        };
+        let rounded_mib = mib_sum & !0xf_ffff;
+        let stride = if rounded_mib > 0x40_0000 {
+            rounded_mib
+        } else {
+            0x40_0000
+        };
+        let Some(offset) = (slot_idx as u64).checked_mul(stride) else {
+            return None;
+        };
+        let Some(va) = MAXWELL_GR_CTX_VA_BASE.checked_add(offset) else {
+            return None;
+        };
+        let Some(end) = va.checked_add(ctx_bytes) else {
+            return None;
+        };
+        if end > (1u64 << 40) {
+            return None;
+        }
+        Some((va, ctx_bytes))
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct TlbInvalidateParams {
         pub pdb_phys: u64,
@@ -3410,6 +3452,18 @@ mod tests {
             mmu_v1::maxwell_bar1_identity_layout(0x8000_0000, 0x1_0000_0000, true),
             (0x40_0000, 0x3fc0_0000, 8)
         );
+
+        // Maxwell internal-VA GR context slot layout.
+        assert_eq!(
+            mmu_v1::maxwell_internal_gr_ctx_va(0, 0x1a900),
+            Some((0xf0_0000_0000, 0x1b000))
+        );
+        assert_eq!(
+            mmu_v1::maxwell_internal_gr_ctx_va(1, 0x1a900),
+            Some((0xf0_0040_0000, 0x1b000))
+        );
+        assert_eq!(mmu_v1::maxwell_internal_gr_ctx_va(0, 0), None);
+        assert_eq!(mmu_v1::maxwell_internal_gr_ctx_va(0x4000, 0x1a900), None);
     }
 
     #[test]

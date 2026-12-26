@@ -67,6 +67,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_idle_pstate_delay_s() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_idle_pcie_gen() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_active_clients(pci: *mut core::ffi::c_void) -> u32;
@@ -4088,6 +4090,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             nv_rs_runtime_set_low_power(pci, false);
             nv_rs_runtime_wake_complete(pci);
+            if k2200_gov.saved_idle_pcie_gen.is_some() {
+                if let Ok(mut g) = lease.lock_register_io() {
+                    gm107_k2200_idle_pcie_restore(pci, &mut g, &mut k2200_gov, 3);
+                }
+            }
             if k2200_gov.enabled && !k2200_gov.is_p0 {
                 if k2200_gov.deep_idle {
                     if let Ok(mut g) = lease.lock_register_io() {
@@ -7574,6 +7581,7 @@ struct Gm107K2200Gov {
     transitions: u64,
     applied_gpc_n: u32,
     thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard,
+    saved_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -7595,6 +7603,7 @@ impl Gm107K2200Gov {
             transitions: 0,
             applied_gpc_n: 0,
             thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new(),
+            saved_idle_pcie_gen: None,
         }
     }
 
@@ -7623,6 +7632,7 @@ impl Gm107K2200Gov {
             transitions: 0,
             applied_gpc_n: core_target.gpc_n,
             thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new(),
+            saved_idle_pcie_gen: None,
         }
     }
 }
@@ -7880,6 +7890,91 @@ fn gm107_k2200_restore_core(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn gm107_k2200_idle_pcie_downstep(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    gov: &mut Gm107K2200Gov,
+) {
+    // SAFETY: Queries module parameter and per-BDF override for this live PCI token.
+    if unsafe { !nv_rs_idle_pcie_gen() }
+        || gov.saved_idle_pcie_gen.is_some()
+        || effective_force_pcie_gen(pci) != 0
+    {
+        return;
+    }
+    let res = nv_rs_core::gpu::pcie_bif::transition_legacy_xp_link_speed(
+        guard,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen1,
+        // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    match res {
+        Ok((before, after)) if before > after => {
+            gov.saved_idle_pcie_gen = Some(before);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_00d7, ((before as u32) << 8) | (after as u32));
+            }
+        }
+        Err((st, Some(prior))) if prior > nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen1 => {
+            gov.saved_idle_pcie_gen = Some(prior);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_00d7, 0xdead_0000 | (st.0 & 0xffff));
+            }
+        }
+        Err((st, None)) => {
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_00d7, 0xdead_0000 | (st.0 & 0xffff));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_k2200_idle_pcie_restore(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    gov: &mut Gm107K2200Gov,
+    attempts: u32,
+) {
+    let Some(orig_speed) = gov.saved_idle_pcie_gen else {
+        return;
+    };
+    let tries = attempts.max(1);
+    for attempt in 0..tries {
+        if attempt > 0 {
+            // SAFETY: `nv_rs_os_busy_us` provides bounded retry backoff.
+            unsafe { nv_rs_os_busy_us(10_000) };
+        }
+        if let Ok((before, after)) = nv_rs_core::gpu::pcie_bif::transition_legacy_xp_link_speed(
+            guard,
+            orig_speed,
+            // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        ) {
+            if after >= orig_speed {
+                gov.saved_idle_pcie_gen = None;
+                // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+                unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_00d8, ((before as u32) << 8) | (after as u32));
+                }
+                return;
+            }
+        }
+    }
+    gov.saved_idle_pcie_gen = Some(orig_speed);
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_00d8, 0xdead_0000 | (orig_speed as u32));
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn gm107_k2200_wake_if_idle(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
@@ -7895,6 +7990,7 @@ fn gm107_k2200_wake_if_idle(
         unsafe { nv_rs_bringup_note(pci, 0x4c47_00d5, 0xdead_0001) };
         return;
     };
+    gm107_k2200_idle_pcie_restore(pci, &mut g, gov, 3);
     if gov.deep_idle {
         if nv_rs_core::gpu::gm107_p0_boost::leave_gm107_k2200_deep_idle(
             &mut McRegisters(&mut g),
@@ -8015,6 +8111,7 @@ fn gm107_k2200_tick(
                     gov.deep_idle = true;
                 }
             }
+            gm107_k2200_idle_pcie_downstep(pci, &mut g, gov);
             let gpc_khz = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|r| g.read(r).ok())
                 .gpc_khz
                 .unwrap_or(0);

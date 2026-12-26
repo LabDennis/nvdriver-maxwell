@@ -1159,3 +1159,103 @@ fn k2200_governor_slide_deep_idle_and_thermal_guard() {
     assert_eq!(g.update(76), Gm107ThermalTier::Warm);
     assert_eq!(g.update(69), Gm107ThermalTier::Full);
 }
+
+#[test]
+fn enter_and_leave_deep_idle_order_and_registers() {
+    let mut io = Io::default();
+    enter_gm107_k2200_deep_idle(&mut io, K2200_MIN_IDLE_DUTY, true, |_| {}).expect("enter");
+    let div_pos = io
+        .events
+        .iter()
+        .position(|e| *e == Event::Write(GPC_DIVIDER, K2200_DEEP_IDLE_GPC_DIVIDER))
+        .expect("deep-idle divider write");
+    let pwm_pos = io
+        .events
+        .iter()
+        .position(|e| *e == Event::Write(PWM_DUTY, K2200_MIN_IDLE_DUTY | PWM_PENDING))
+        .expect("deep-idle PWM write");
+    assert!(
+        div_pos < pwm_pos,
+        "deep idle must lower GPC divider before lowering voltage"
+    );
+
+    io.events.clear();
+    leave_gm107_k2200_deep_idle(&mut io, BOOT_DUTY, |_| {}).expect("leave");
+    let wake_pwm_pos = io
+        .events
+        .iter()
+        .position(|e| *e == Event::Write(PWM_DUTY, BOOT_DUTY | PWM_PENDING))
+        .expect("wake PWM write");
+    let wake_div_pos = io
+        .events
+        .iter()
+        .position(|e| *e == Event::Write(GPC_DIVIDER, FALLBACK_DIVIDER))
+        .expect("wake divider restore");
+    assert!(
+        wake_pwm_pos < wake_div_pos,
+        "leave deep idle must raise voltage before restoring GPC divider"
+    );
+}
+
+#[test]
+fn enter_deep_idle_rolls_back_divider_on_voltage_error() {
+    // Write 1 = GPC_DIVIDER (135 MHz); write 2 = PWM_PERIOD; write 3 = PWM_DUTY fails;
+    // write 4 = rollback GPC_DIVIDER back to FALLBACK_DIVIDER.
+    let mut io = Io {
+        fail_after_write: Some(3),
+        ..Default::default()
+    };
+    let err = enter_gm107_k2200_deep_idle(&mut io, K2200_MIN_IDLE_DUTY, true, |_| {}).unwrap_err();
+    assert!(matches!(
+        err,
+        ClockError::Register {
+            offset: PWM_DUTY,
+            ..
+        }
+    ));
+    assert_eq!(io.regs[&GPC_DIVIDER], FALLBACK_DIVIDER);
+}
+
+#[test]
+fn enter_deep_idle_rejects_active_p0_mux() {
+    let mut io = Io::default();
+    io.regs.insert(MUX, GPC_MUX_BIT);
+    let orig_div = io.regs[&GPC_DIVIDER];
+    let orig_pwm = io.regs[&PWM_DUTY];
+    let err = enter_gm107_k2200_deep_idle(&mut io, K2200_MIN_IDLE_DUTY, true, |_| {}).unwrap_err();
+    assert_eq!(
+        err,
+        ClockError::Readback {
+            offset: MUX,
+            value: GPC_MUX_BIT,
+        }
+    );
+    assert_eq!(io.regs[&GPC_DIVIDER], orig_div);
+    assert_eq!(io.regs[&PWM_DUTY], orig_pwm);
+    assert!(io.events.iter().all(|e| !matches!(e, Event::Write(..))));
+}
+
+#[test]
+fn thermal_guard_hysteresis_steps_and_recovers() {
+    let mut g = Gm107ThermalGuard::new();
+    assert_eq!(g.update(74), Gm107ThermalTier::Full);
+    assert!(!g.is_throttled());
+    assert_eq!(g.target_gpc_n(50), 50);
+
+    assert_eq!(g.update(75), Gm107ThermalTier::Warm);
+    assert!(g.is_throttled());
+    assert_eq!(g.target_gpc_n(50), 46);
+
+    assert_eq!(g.update(81), Gm107ThermalTier::Warm);
+    assert_eq!(g.update(82), Gm107ThermalTier::Hot);
+    assert_eq!(g.target_gpc_n(50), 36);
+
+    assert_eq!(g.update(77), Gm107ThermalTier::Hot);
+    assert_eq!(g.update(76), Gm107ThermalTier::Warm);
+    assert_eq!(g.target_gpc_n(50), 46);
+
+    assert_eq!(g.update(71), Gm107ThermalTier::Warm);
+    assert_eq!(g.update(70), Gm107ThermalTier::Full);
+    assert!(!g.is_throttled());
+    assert_eq!(g.target_gpc_n(50), 50);
+}

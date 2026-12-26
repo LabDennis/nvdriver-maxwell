@@ -1248,7 +1248,12 @@ pub fn enter_gm107_k2200_deep_idle(
         check(io, GPC_DIVIDER, u32::MAX, K2200_DEEP_IDLE_GPC_DIVIDER)?;
     }
     if (K2200_MIN_IDLE_DUTY..=K2200_MAX_DUTY).contains(&idle_duty) {
-        set_voltage(io, idle_duty, &mut delay_us)?;
+        if let Err(err) = set_voltage(io, idle_duty, &mut delay_us) {
+            if use_135mhz {
+                let _ = write(io, GPC_DIVIDER, FALLBACK_DIVIDER);
+            }
+            return Err(err);
+        }
     }
     Ok(())
 }

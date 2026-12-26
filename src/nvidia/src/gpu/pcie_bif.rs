@@ -1703,6 +1703,84 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
     }
 }
 
+/// Transitions a Maxwell/Pascal PCIe link in either direction (`Gen3 -> Gen1` during
+/// idle or `Gen1 -> Gen3` on wake) directly via `NV_XP_PL_LINK_CONFIG_0` without
+/// altering `NV_XVE_LINK_CONTROL_STATUS_2`, while temporarily disabling ASPM and
+/// restoring `NV_XP_DL_MGR_0`, `NV_XVE_PRIV_XV_0[8:7]`, and ASPM on every exit path.
+#[inline(never)]
+pub fn transition_legacy_xp_link_speed<R: RegisterIo>(
+    io: &mut R,
+    target: PcieSpeed,
+    mut delay_us: impl FnMut(u32),
+) -> Result<(PcieSpeed, PcieSpeed), (NvStatus, Option<PcieSpeed>)> {
+    if target > PcieSpeed::Gen3 {
+        return Err((NvStatus(0x1f), None));
+    }
+    let (before, _) =
+        poll_consistent_speed_and_idle_cfg0(io, &mut delay_us).map_err(|e| (e, None))?;
+    if before == target {
+        return Ok((before, before));
+    }
+    let lcs = poll_link_training_clear(io, &mut delay_us, 250).map_err(|e| (e, None))?;
+    let orig_8b8c0 = read_valid_bar0(io, NV_XP_DL_MGR_0).map_err(|e| (e, None))?;
+    let orig_88150 = read_valid_bar0(io, NV_XVE_PRIV_XV_0).map_err(|e| (e, None))?;
+    let lanes = ((lcs >> 20) & 0x3f) as u8;
+    let orig_aspm = lcs & LINK_CTRL_ASPM_MASK;
+
+    let mut wrote_aspm = false;
+    let mut wrote_88150 = false;
+    let mut wrote_8b8c0 = false;
+    let mut attempted_change = false;
+
+    let res = (|| -> Result<PcieSpeed, NvStatus> {
+        if orig_aspm != 0 {
+            write_xve_link_ctrl(io, lcs & !LINK_CTRL_ASPM_MASK)?;
+            wrote_aspm = true;
+        }
+        if (orig_88150 & 0x180) != 0x180 {
+            io.write32(NV_XVE_PRIV_XV_0, orig_88150 | 0x180)?;
+            wrote_88150 = true;
+        }
+        if (orig_8b8c0 & 0x4) == 0 {
+            io.write32(NV_XP_DL_MGR_0, orig_8b8c0 | 0x4)?;
+            wrote_8b8c0 = true;
+        }
+        attempted_change = true;
+        run_pascal_xp_link_change_attempts(
+            io,
+            target,
+            pascal_lane_width_bits(lanes),
+            11,
+            None,
+            &mut delay_us,
+        )
+    })();
+
+    if wrote_8b8c0 {
+        let _ = io.write32(NV_XP_DL_MGR_0, orig_8b8c0);
+    }
+    if wrote_88150 {
+        if let Ok(cur_88150) = read_valid_bar0(io, NV_XVE_PRIV_XV_0) {
+            let restored = (cur_88150 & !0x180) | (orig_88150 & 0x180);
+            if restored != cur_88150 {
+                let _ = io.write32(NV_XVE_PRIV_XV_0, restored);
+            }
+        }
+    }
+    if wrote_aspm {
+        if let Ok(cur_lcs) = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
+            let _ = write_xve_link_ctrl(io, (cur_lcs & !LINK_CTRL_ASPM_MASK) | orig_aspm);
+        }
+    }
+
+    match res {
+        Ok(after) if after == target => Ok((before, after)),
+        Ok(_) => Err((NvStatus(0x65), Some(before))),
+        Err(st) if attempted_change => Err((st, Some(before))),
+        Err(st) => Err((st, None)),
+    }
+}
+
 /// PCIe Active State Power Management (ASPM) mode (`LINK_CONTROL[1:0]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -6804,5 +6882,130 @@ mod tests {
         assert_eq!((mock.lcs >> 16) & 0xf, 1);
         assert_eq!(mock.lcs2 & 0xf, 3);
         assert_eq!(mock.retrains, 2);
+    }
+
+    #[derive(Clone)]
+    struct LegacyXpIdleMock {
+        lcs: u32,
+        lcs2: u32,
+        r88150: u32,
+        r8b8c0: u32,
+        cfg0: u32,
+        fail_trigger: bool,
+        saw_rate_mask: u8,
+    }
+
+    impl LegacyXpIdleMock {
+        fn new(speed: PcieSpeed, aspm: u32) -> Self {
+            Self {
+                lcs: (16 << 20) | ((speed as u32) << 16) | aspm,
+                lcs2: 3,
+                r88150: 0x0000_0040,
+                r8b8c0: 0x0000_0010,
+                cfg0: pascal_link_rate_bits(speed) | 0x0050_5800,
+                fail_trigger: false,
+                saw_rate_mask: 0,
+            }
+        }
+    }
+
+    impl RegisterIo for LegacyXpIdleMock {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                NV_XVE_PRIV_XV_0 => self.r88150,
+                NV_XP_DL_MGR_0 => self.r8b8c0,
+                NV_XP_PL_LINK_CONFIG_0 => self.cfg0,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => {
+                    self.lcs = (self.lcs & !LINK_CTRL_ASPM_MASK) | (value & LINK_CTRL_ASPM_MASK);
+                }
+                NV_XVE_LINK_CONTROL_STATUS_2 => {
+                    self.lcs2 = value;
+                }
+                NV_XVE_PRIV_XV_0 => {
+                    self.r88150 = value;
+                }
+                NV_XP_DL_MGR_0 => {
+                    self.r8b8c0 = value;
+                }
+                NV_XP_PL_LINK_CONFIG_0 => {
+                    let rate = (value >> 18) & 0x3;
+                    self.saw_rate_mask |= 1u8 << rate;
+                    self.cfg0 = value & !0x1;
+                    if (value & 0x1) != 0 && !self.fail_trigger {
+                        let new_speed = match rate {
+                            0 => 3u32,
+                            1 => 2u32,
+                            _ => 1u32,
+                        };
+                        self.lcs = (self.lcs & !(0xf << 16)) | (new_speed << 16);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn legacy_xp_transition_gen3_to_gen1_and_back_to_gen3() {
+        let mut mock = LegacyXpIdleMock::new(PcieSpeed::Gen3, 0x3);
+        let orig_lcs2 = mock.lcs2;
+        assert_eq!(
+            transition_legacy_xp_link_speed(&mut mock, PcieSpeed::Gen1, |_| {}),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen1))
+        );
+        assert_eq!((mock.lcs >> 16) & 0xf, 1);
+        assert_eq!((mock.cfg0 >> 18) & 0x3, 2);
+        assert_eq!(mock.lcs2, orig_lcs2);
+        assert_eq!(mock.lcs & LINK_CTRL_ASPM_MASK, 0x3);
+        assert_eq!(mock.r88150, 0x0000_0040);
+        assert_eq!(mock.r8b8c0, 0x0000_0010);
+        assert_ne!(mock.saw_rate_mask & (1 << 2), 0);
+
+        mock.saw_rate_mask = 0;
+        assert_eq!(
+            transition_legacy_xp_link_speed(&mut mock, PcieSpeed::Gen3, |_| {}),
+            Ok((PcieSpeed::Gen1, PcieSpeed::Gen3))
+        );
+        assert_eq!((mock.lcs >> 16) & 0xf, 3);
+        assert_eq!((mock.cfg0 >> 18) & 0x3, 0);
+        assert_eq!(mock.lcs2, orig_lcs2);
+        assert_eq!(mock.lcs & LINK_CTRL_ASPM_MASK, 0x3);
+        assert_eq!(mock.r88150, 0x0000_0040);
+        assert_eq!(mock.r8b8c0, 0x0000_0010);
+        assert_ne!(mock.saw_rate_mask & (1 << 0), 0);
+    }
+
+    #[test]
+    fn legacy_xp_transition_noop_when_already_at_target() {
+        let mut mock = LegacyXpIdleMock::new(PcieSpeed::Gen3, 0x3);
+        assert_eq!(
+            transition_legacy_xp_link_speed(&mut mock, PcieSpeed::Gen3, |_| {}),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(mock.saw_rate_mask, 0);
+        assert_eq!(mock.r88150, 0x0000_0040);
+        assert_eq!(mock.r8b8c0, 0x0000_0010);
+    }
+
+    #[test]
+    fn legacy_xp_transition_failure_restores_controls_and_reports_prior() {
+        let mut mock = LegacyXpIdleMock::new(PcieSpeed::Gen3, 0x3);
+        mock.fail_trigger = true;
+        assert_eq!(
+            transition_legacy_xp_link_speed(&mut mock, PcieSpeed::Gen1, |_| {}),
+            Err((NvStatus(0x65), Some(PcieSpeed::Gen3)))
+        );
+        assert_eq!((mock.lcs >> 16) & 0xf, 3);
+        assert_eq!(mock.lcs & LINK_CTRL_ASPM_MASK, 0x3);
+        assert_eq!(mock.r88150, 0x0000_0040);
+        assert_eq!(mock.r8b8c0, 0x0000_0010);
     }
 }

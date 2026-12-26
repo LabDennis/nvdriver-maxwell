@@ -53,8 +53,13 @@ pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
+pub const CLASS_3D_MAXWELL_A: u32 = 0xb097;
+pub const CLASS_3D_MAXWELL_B: u32 = 0xb197;
+pub const CLASS_3D_PASCAL_A: u32 = 0xc097;
+pub const CLASS_3D_PASCAL_B: u32 = 0xc197;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+pub const CLASS_I2M: u32 = 0xa140;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
 pub const CLASS_NVDEC_GP100: u32 = 0xc1b0;
@@ -89,7 +94,17 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || class == CLASS_3D_VOLTA || class == CLASS_TWOD
+    is_compute_class(class)
+        || matches!(
+            class,
+            CLASS_3D_MAXWELL_A
+                | CLASS_3D_MAXWELL_B
+                | CLASS_3D_PASCAL_A
+                | CLASS_3D_PASCAL_B
+                | CLASS_3D_VOLTA
+                | CLASS_TWOD
+                | CLASS_I2M
+        )
 }
 
 #[inline]

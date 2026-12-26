@@ -6702,7 +6702,7 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
     );
     assert_eq!(
         world.alloc(CH0, obj_bad, 0xc097, &[]).0,
-        status::NOT_SUPPORTED.0
+        status::INVALID_CLASS.0
     );
 
     let gr_allocs: Vec<bool> = world
@@ -6727,6 +6727,63 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
     assert_eq!(gr_frees, vec![false, false, true]);
 
     assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn maxwell_3d_i2m_and_2d_objects_route_to_gr0() {
+    for cls in [
+        channel::CLASS_3D_MAXWELL_A,
+        channel::CLASS_3D_MAXWELL_B,
+        channel::CLASS_3D_PASCAL_A,
+        channel::CLASS_3D_PASCAL_B,
+        channel::CLASS_I2M,
+    ] {
+        assert!(channel::is_gr_class(cls), "expected GR class {cls:#x}");
+    }
+    let mut gm107 = GpuFacts::new(0x1170_00a2, 0x13bd_10de, 0x0000_10de, 0xa2);
+    gm107.video = v100().facts.unwrap().video;
+    let mut world = World::bare();
+    world.node.gpus.set_facts(GPU, gm107).unwrap();
+    let client = world.client;
+    world.populate(client);
+    world.engine.kernel.channel_blocks = 0b11;
+
+    world.compute_group(TSG, SHARE);
+    let mut ch_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    ch_params.userd = 0;
+    ch_params.userd_offset = 0;
+    let ch_params = ch_params.bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_MAXWELL, &ch_params)
+            .0,
+        0
+    );
+
+    let obj_3d = 0x5c00_0070;
+    let obj_i2m = 0x5c00_0071;
+    let obj_2d = 0x5c00_0072;
+    assert_eq!(
+        world.alloc(CH0, obj_3d, channel::CLASS_3D_MAXWELL_A, &[]).0,
+        0
+    );
+    assert_eq!(world.alloc(CH0, obj_i2m, channel::CLASS_I2M, &[]).0, 0);
+    assert_eq!(world.alloc(CH0, obj_2d, channel::CLASS_TWOD, &[]).0, 0);
+
+    let gr_allocs: Vec<bool> = world
+        .engine
+        .take()
+        .into_iter()
+        .filter(|s| s.starts_with("gr-alloc "))
+        .map(|s| s.ends_with("first=1"))
+        .collect();
+    assert_eq!(gr_allocs, vec![true, false, false]);
+
+    assert_eq!(world.free(obj_3d), 0);
+    assert_eq!(world.free(obj_i2m), 0);
+    assert_eq!(world.free(obj_2d), 0);
     assert_eq!(world.free(CH0), 0);
     assert_eq!(world.free(TSG), 0);
 }

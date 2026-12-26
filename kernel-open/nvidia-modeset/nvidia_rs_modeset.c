@@ -2291,7 +2291,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	 * window push buffers below: the front end writes this buffer itself, and
 	 * registering it as SYSMEM (0x003e) halved flip event delivery on TU106
 	 * (30 fps instead of 59 fps at 1080p60). */
-	if (dev->caps.display_present &&
+	if (dev->caps.display_present && dev->caps.max_windows != 0 &&
 	    nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE, &dev->notify_pb) == 0 &&
 	    nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 					   NV_KMS_H_SYNC_PB_MEM, 0x0040U,
@@ -2302,12 +2302,13 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 					   NV_KMS_H_SYNC_PB_MEM, 0, 0,
 					   dev->notify_pb.size - 1) == 0)
 		dev->notify_ready = true;
-	else if (dev->caps.display_present)
+	else if (dev->caps.display_present && dev->caps.max_windows != 0)
 		pr_warn("nvidia_rs_modeset: display notifier ctxdma setup failed\n");
 	KMS_MARK("notifier-ctxdma");
 
 	/* Allocate DMA-coherent Core + per-head Window & CursorImm channels on display GPUs. */
-	if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
+	if (dev->caps.display_present && dev->caps.max_windows != 0 &&
+	    dev->caps.core_channel_class != 0 &&
 	    dev->caps.window_channel_class != 0 &&
 	    nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_PB_RING_BYTES, &dev->core_pb) == 0) {
 		struct nvdisp_dma_ch_alloc_params ch_p;
@@ -2595,7 +2596,8 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev,
  * display session never touches disp_bar0. */
 static void kms_map_disp_bar0(struct nv_rs_kms_device *dev)
 {
-	if (!dev->caps.display_present || dev->caps.bar0_phys == 0 ||
+	if (!dev->caps.display_present || dev->caps.max_windows == 0 ||
+	    dev->caps.bar0_phys == 0 ||
 	    dev->caps.bar0_size < (NV_UDISP_NVDISP_CORE_BASE + 0x60000ULL))
 		return;
 	/* Guard each mapping by its own pointer: a retry after only one of the
@@ -3077,7 +3079,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			 * to unwind.  Publishing it instead would answer -EIO to every flip
 			 * for the rest of the device's life. */
 			kms_map_disp_bar0(dev);
-			if (dev->caps.display_present && dev->caps.bar0_phys != 0 &&
+			if (dev->caps.display_present && dev->caps.max_windows != 0 &&
+			    dev->caps.bar0_phys != 0 &&
 			    !dev->disp_bar0) {
 				pr_warn("nvidia_rs_modeset: display user area unmappable, refusing to open gpu_id=%u\n",
 					gpu_id);

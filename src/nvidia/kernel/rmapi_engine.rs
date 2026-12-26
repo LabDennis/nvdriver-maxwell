@@ -3882,71 +3882,256 @@ impl LiveEngine {
         Some((pt, u64::from(walk.small_pte_index)))
     }
 
-    fn nvd17_v1_pte(addr: u64, sysmem: bool) -> u64 {
+    fn nvd17_v1_pte_with_flags(
+        addr: u64,
+        sysmem: bool,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> u64 {
         mmu_v1::encode_pte(mmu_v1::PteParams {
             valid: true,
             privilege: false,
-            read_only: false,
+            read_only,
             encrypted: false,
             phys_addr: addr,
             peer_id: 0,
-            volatile: sysmem,
+            volatile,
             aperture: if sysmem {
                 mmu_v1::PteAperture::SysMemCoh
             } else {
                 mmu_v1::PteAperture::VideoMemory
             },
             lock: false,
-            kind: mmu_v1::NV_MMU_PTE_KIND_PITCH,
+            kind: pte_kind,
             comptagline: 0,
             read_disable: false,
             write_disable: false,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn map_rm_default_v1(
+    fn nvd17_v1_pte(addr: u64, sysmem: bool) -> u64 {
+        Self::nvd17_v1_pte_with_flags(addr, sysmem, mmu_v1::NV_MMU_PTE_KIND_PITCH, false, sysmem)
+    }
+
+    fn maxwell_v1_sparse_pte(&self) -> Result<u64, NvStatus> {
+        match self.arch_mode {
+            EngineArchMode::Maxwell(chip) => mmu_v1::encode_sparse_pte(chip),
+            _ => Err(status::NOT_SUPPORTED),
+        }
+    }
+
+    fn resolve_v1_target_pdb(&mut self, pdb_phys: u64) -> Result<u64, NvStatus> {
+        if !self.active || self.pci.is_null() {
+            return Err(status::INVALID_STATE);
+        }
+        if pdb_phys != 0 {
+            Ok(pdb_phys)
+        } else {
+            self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)
+        }
+    }
+
+    #[inline(never)]
+    fn rollback_v1_ptes(
         &mut self,
+        pdb: u64,
+        chunks: &[(u64, u64, u64)],
+        rollback_count: u64,
+        rollback_pte: u64,
+    ) -> bool {
+        let mut ok = true;
+        let mut rem = rollback_count;
+        for &(pt, pte_start, chunk_len) in chunks {
+            if rem == 0 {
+                break;
+            }
+            let n = rem.min(chunk_len);
+            for i in 0..n {
+                if self
+                    .pramin_write64_checked(pt + (pte_start + i) * 8, rollback_pte)
+                    .is_err()
+                {
+                    ok = false;
+                }
+            }
+            rem -= n;
+        }
+        if self.flush_bus_checked().is_err() || self.flush_tlb_checked(pdb).is_err() {
+            ok = false;
+        }
+        ok
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map_v1_in_pdb(
+        &mut self,
+        pdb: u64,
         va_base: u64,
         page_count: u64,
-        phys_span_ok: impl FnOnce(u64) -> bool,
         sysmem: bool,
-        mut addr: impl FnMut(u64) -> Option<u64>,
-    ) -> Result<(), NvStatus> {
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+        mut addr: impl FnMut(u64) -> Result<u64, NvStatus>,
+    ) -> NvStatus {
+        const MMU_V1_VA_LIMIT: u64 = 1u64 << 40;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
         if page_count == 0 {
-            return Ok(());
+            return status::OK;
         }
-        let span = page_count.checked_mul(0x1000).ok_or(status::NO_MEMORY)?;
-        va_base.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
-        if !phys_span_ok(span) {
-            return Err(status::NO_MEMORY);
+        if (va_base & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > MMU_V1_VA_LIMIT {
+            return status::INVALID_ARGUMENT;
+        }
+        let rollback_pte = if restore_sparse {
+            match self.maxwell_v1_sparse_pte() {
+                Ok(p) => p,
+                Err(st) => return st,
+            }
+        } else {
+            0
+        };
+        let Ok(pages_usize) = usize::try_from(page_count) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let mut phys_addrs = AutoKernelVec::<u64>::new();
+        if !phys_addrs.0.reserve_total(pages_usize) {
+            return status::NO_MEMORY;
+        }
+        for i in 0..page_count {
+            let p = match addr(i) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            if (p & 0xfff) != 0 {
+                return status::INVALID_ARGUMENT;
+            }
+            if phys_addrs.0.push(p).is_none() {
+                return status::NO_MEMORY;
+            }
         }
         let pde_shift = u64::from(self.nvd17_v1_shift()) + 10;
-        let mut cur: Option<(u64, u64)> = None;
-        for i in 0..page_count {
-            let va = va_base + i * 0x1000;
-            let pt = match cur {
-                Some((p, t)) if p == va >> pde_shift => t,
-                _ => {
-                    let Some((t, _)) = self.nvd17_v1_pt(pde3, va, true) else {
-                        return Err(status::NO_MEMORY);
-                    };
-                    cur = Some((va >> pde_shift, t));
-                    t
-                }
+        let pt_entries = 1u64 << (pde_shift - 12);
+        let mut chunks = AutoKernelVec::<(u64, u64, u64)>::new();
+        let mut off = 0u64;
+        while off < page_count {
+            let va = va_base + off * 0x1000;
+            let pte_start = (va >> 12) & (pt_entries - 1);
+            let chunk_len = (pt_entries - pte_start).min(page_count - off);
+            let Some((pt, _)) = self.nvd17_v1_pt(pdb, va, true) else {
+                return status::NO_MEMORY;
             };
-            let Some(a) = addr(i) else {
-                return Err(status::NO_MEMORY);
-            };
-            let idx_p = (va >> 12) & ((1u64 << (pde_shift - 12)) - 1);
-            self.pramin_write64(pt + idx_p * 8, Self::nvd17_v1_pte(a, sysmem));
+            if chunks.0.push((pt, pte_start, chunk_len)).is_none() {
+                return status::NO_MEMORY;
+            }
+            off += chunk_len;
         }
-        self.flush_bus_checked()?;
-        self.flush_tlb_checked(pde3)?;
-        Ok(())
+        let mut written = 0u64;
+        let slice = phys_addrs.0.as_slice();
+        for &(pt, pte_start, chunk_len) in chunks.0.as_slice() {
+            for i in 0..chunk_len {
+                let pte = Self::nvd17_v1_pte_with_flags(
+                    slice[written as usize],
+                    sysmem,
+                    pte_kind,
+                    read_only,
+                    volatile,
+                );
+                if let Err((st, may_have_stored)) =
+                    self.pramin_write64_checked(pt + (pte_start + i) * 8, pte)
+                {
+                    if written > 0 || may_have_stored {
+                        self.last_map_touched_ptes = true;
+                        let rb_count = if may_have_stored { written + 1 } else { written };
+                        if !self.rollback_v1_ptes(pdb, chunks.0.as_slice(), rb_count, rollback_pte) {
+                            self.last_map_unconfirmed = true;
+                        }
+                    }
+                    return st;
+                }
+                written += 1;
+            }
+        }
+        if let Err(st) = self.flush_bus_checked().and_then(|()| self.flush_tlb_checked(pdb)) {
+            self.last_map_touched_ptes = true;
+            self.last_map_unconfirmed = true;
+            return st;
+        }
+        status::OK
+    }
+
+    #[inline(never)]
+    fn unmap_v1_in_pdb_checked(
+        &mut self,
+        pdb: u64,
+        va_base: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        const MMU_V1_VA_LIMIT: u64 = 1u64 << 40;
+        if size == 0 {
+            return status::OK;
+        }
+        if !self.active || self.pci.is_null() || pdb == 0 {
+            return status::INVALID_STATE;
+        }
+        if (va_base & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let page_count = size.div_ceil(0x1000);
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > MMU_V1_VA_LIMIT {
+            return status::INVALID_ARGUMENT;
+        }
+        let fill_pte = if restore_sparse {
+            match self.maxwell_v1_sparse_pte() {
+                Ok(p) => p,
+                Err(st) => return st,
+            }
+        } else {
+            0
+        };
+        let pde_shift = u64::from(self.nvd17_v1_shift()) + 10;
+        let pt_entries = 1u64 << (pde_shift - 12);
+        let mut off = 0u64;
+        while off < page_count {
+            let va = va_base + off * 0x1000;
+            let pte_start = (va >> 12) & (pt_entries - 1);
+            let chunk_len = (pt_entries - pte_start).min(page_count - off);
+            if let Some((pt, _)) = self.nvd17_v1_pt(pdb, va, false) {
+                for i in 0..chunk_len {
+                    if let Err((st, _)) =
+                        self.pramin_write64_checked(pt + (pte_start + i) * 8, fill_pte)
+                    {
+                        let _ = self.flush_bus_checked();
+                        let _ = self.flush_tlb_checked(pdb);
+                        return st;
+                    }
+                }
+            }
+            off += chunk_len;
+        }
+        if let Err(st) = self.flush_bus_checked().and_then(|()| self.flush_tlb_checked(pdb)) {
+            return st;
+        }
+        status::OK
     }
 
     #[inline(never)]
@@ -4976,6 +5161,35 @@ impl LiveEngine {
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        if self.arch_mode.is_maxwell() {
+            let pdb = match self.resolve_v1_target_pdb(pde3) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            if start_page.checked_add(page_count).is_none() {
+                return status::INVALID_ARGUMENT;
+            }
+            let gpu_id = self.gpu_id;
+            return self.map_v1_in_pdb(
+                pdb,
+                va_base,
+                page_count,
+                true,
+                pte_kind,
+                read_only,
+                volatile,
+                restore_sparse,
+                |k| {
+                    let mut phys = 0u64;
+                    if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, os_token, start_page + k, &mut phys) }
+                        != 0
+                    {
+                        return Err(status::INVALID_ADDRESS);
+                    }
+                    Ok(phys)
+                },
+            );
+        }
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -5206,16 +5420,35 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         if self.arch_mode.is_maxwell() {
+            let pdb = match self.resolve_v1_target_pdb(0) {
+                Ok(p) => p,
+                Err(st) => return Err(st),
+            };
+            if start_page.checked_add(page_count).is_none() {
+                return Err(status::INVALID_ARGUMENT);
+            }
             let gpu_id = self.gpu_id;
-            return self.map_rm_default_v1(va_base, page_count, |_| true, true, |page| {
-                let mut dma = 0u64;
-                if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, os_token, start_page + page, &mut dma) }
-                    != 0
-                {
-                    return None;
-                }
-                Some(dma)
-            });
+            let st = self.map_v1_in_pdb(
+                pdb,
+                va_base,
+                page_count,
+                true,
+                mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                read_only,
+                volatile,
+                restore_sparse,
+                |page| {
+                    let mut dma = 0u64;
+                    if unsafe {
+                        nv_rs_rmapi_os_page_dma(gpu_id, os_token, start_page + page, &mut dma)
+                    } != 0
+                    {
+                        return Err(status::INVALID_ADDRESS);
+                    }
+                    Ok(dma)
+                },
+            );
+            return if st == status::OK { Ok(()) } else { Err(st) };
         }
         if !self.uses_mmu_v2() {
             return Err(status::NOT_SUPPORTED);
@@ -5527,6 +5760,9 @@ impl LiveEngine {
         size: u64,
         restore_sparse: bool,
     ) -> NvStatus {
+        if self.arch_mode.is_maxwell() {
+            return self.unmap_v1_in_pdb_checked(pde3, va_base, size, restore_sparse);
+        }
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -6103,21 +6339,7 @@ impl LiveEngine {
             return status::OK;
         }
         if self.arch_mode.is_maxwell() {
-            let page_count = size.div_ceil(0x1000);
-            let pde3 = self.rm_default_pdb;
-            for i in 0..page_count {
-                let va = va_base + i * 0x1000;
-                if let Some((pt, pte_idx)) = self.nvd17_v1_pt(pde3, va, false) {
-                    self.pramin_write64(pt + pte_idx * 8, 0);
-                }
-            }
-            if let Err(st) = self.flush_bus_checked() {
-                return st;
-            }
-            return match self.flush_tlb_checked(pde3) {
-                Ok(()) => status::OK,
-                Err(st) => st,
-            };
+            return self.unmap_v1_in_pdb_checked(self.rm_default_pdb, va_base, size, restore_sparse);
         }
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
@@ -6152,6 +6374,40 @@ impl LiveEngine {
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        if self.arch_mode.is_maxwell() {
+            const MMU_V1_VIDMEM_PHYS_LIMIT: u64 = 1u64 << 37;
+            let pdb = match self.resolve_v1_target_pdb(pde3) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            let page_count = size.div_ceil(0x1000);
+            if page_count == 0 {
+                return status::OK;
+            }
+            if (vram_phys & 0xfff) != 0 {
+                return status::INVALID_ARGUMENT;
+            }
+            let Some(span) = page_count.checked_mul(0x1000) else {
+                return status::INVALID_ARGUMENT;
+            };
+            if vram_phys
+                .checked_add(span)
+                .is_none_or(|end| end > MMU_V1_VIDMEM_PHYS_LIMIT)
+            {
+                return status::INVALID_ARGUMENT;
+            }
+            return self.map_v1_in_pdb(
+                pdb,
+                va_base,
+                page_count,
+                false,
+                pte_kind,
+                read_only,
+                volatile,
+                restore_sparse,
+                |page| Ok(vram_phys + page * 0x1000),
+            );
+        }
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -6227,13 +6483,36 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         if self.arch_mode.is_maxwell() {
-            return self.map_rm_default_v1(
+            const MMU_V1_VIDMEM_PHYS_LIMIT: u64 = 1u64 << 37;
+            let pdb = self.resolve_v1_target_pdb(0)?;
+            let page_count = size.div_ceil(0x1000);
+            if page_count == 0 {
+                return Ok(());
+            }
+            if (vram_phys & 0xfff) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let span = page_count
+                .checked_mul(0x1000)
+                .ok_or(status::INVALID_ARGUMENT)?;
+            if vram_phys
+                .checked_add(span)
+                .is_none_or(|end| end > MMU_V1_VIDMEM_PHYS_LIMIT)
+            {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let st = self.map_v1_in_pdb(
+                pdb,
                 va_base,
-                size.div_ceil(0x1000),
-                |span| vram_phys.checked_add(span - 1).is_some(),
+                page_count,
                 false,
-                |page| Some(vram_phys + page * 0x1000),
+                pte_kind,
+                read_only,
+                volatile,
+                restore_sparse,
+                |page| Ok(vram_phys + page * 0x1000),
             );
+            return if st == status::OK { Ok(()) } else { Err(st) };
         }
         if !self.uses_mmu_v2() {
             return Err(status::NOT_SUPPORTED);
@@ -6268,6 +6547,13 @@ impl LiveEngine {
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        if self.arch_mode.is_maxwell() {
+            let pdb = match self.resolve_v1_target_pdb(0) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            return self.map_vram_in_pdb(pdb, va_base, vram_phys, size, pte_kind);
+        }
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -11592,6 +11878,29 @@ impl Engine for LiveEngine {
     }
 
     fn prepare_space_map(&mut self, _gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
+        if self.arch_mode.is_maxwell() {
+            const MMU_V1_VA_LIMIT: u64 = 1u64 << 40;
+            if let Err(st) = self.resolve_v1_target_pdb(pdb_phys) {
+                return st;
+            }
+            if size == 0 {
+                return status::OK;
+            }
+            if (va & 0xfff) != 0 {
+                return status::INVALID_ARGUMENT;
+            }
+            let Some(span) = size.div_ceil(0x1000).checked_mul(0x1000) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let Some(va_end) = va.checked_add(span) else {
+                return status::INVALID_ARGUMENT;
+            };
+            return if va_end <= MMU_V1_VA_LIMIT {
+                status::OK
+            } else {
+                status::INVALID_ARGUMENT
+            };
+        }
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -11610,6 +11919,9 @@ impl Engine for LiveEngine {
     }
 
     fn finish_space_map(&mut self, _gpu: u32, pdb_phys: u64, commit: bool) {
+        if self.arch_mode.is_maxwell() {
+            return;
+        }
         let target_pdb = if pdb_phys != 0 {
             pdb_phys
         } else {
@@ -11648,6 +11960,23 @@ impl Engine for LiveEngine {
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        if self.arch_mode.is_maxwell() {
+            let pdb = match self.resolve_v1_target_pdb(pdb_phys) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            return self.map_sysmem_in_pdb_full(
+                pdb,
+                va,
+                os_token,
+                start_page,
+                page_count,
+                pte_kind,
+                read_only,
+                volatile,
+                restore_sparse,
+            );
+        }
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -11702,6 +12031,22 @@ impl Engine for LiveEngine {
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        if self.arch_mode.is_maxwell() {
+            let pdb = match self.resolve_v1_target_pdb(pdb_phys) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            return self.map_vram_in_pdb_full(
+                pdb,
+                va,
+                vram_phys,
+                size,
+                pte_kind,
+                read_only,
+                volatile,
+                restore_sparse,
+            );
+        }
         if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
@@ -19861,62 +20206,114 @@ mod tests {
     }
 
     #[test]
-    fn maxwell_default_page_dir_allocates_v1_root_while_v2_ops_reject() {
+    fn maxwell_default_page_dir_allocates_v1_root_and_maps_v1_ptes() {
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
         eng.active = true;
         eng.pci = mock.pci();
-        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
         eng.vram_floor = 0x1000_0000;
         eng.vram_cursor = 0x1200_0000;
 
-        // Active Maxwell engine with VRAM returns a 16 KiB zeroed MMU v1 default root.
+        // Active Maxwell engine with VRAM returns a 128 KiB zeroed MMU v1 default root.
         let root = eng.default_page_dir(0).expect("maxwell default root");
-        assert_eq!(root, 0x11ff_c000);
+        assert_eq!(root, 0x11fe_0000);
         assert_eq!(root & 0xfff, 0);
         assert_eq!(eng.vram_cursor, root);
         // Repeated lookup returns the cached root without reallocating.
         assert_eq!(eng.default_page_dir(0), Some(root));
         assert_eq!(eng.vram_cursor, root);
 
-        // MMU v2 operations still reject Maxwell without modifying the default root.
         assert_eq!(
             eng.prepare_space_map(0, 0, 0x1_0000, 0x1000),
-            status::NOT_SUPPORTED
+            status::OK
         );
-        assert_eq!(
-            eng.map_default_vram(0, 0x1_0000, 0x40_0000, 0x1000, 0),
-            status::NOT_SUPPORTED
-        );
-        assert_eq!(
-            eng.map_default_sysmem(0, 0x1_0000, 1, 0, 1, false),
-            status::NOT_SUPPORTED
-        );
+        // Sparse PTE is unsupported on GM107.
         assert_eq!(
             eng.map_space_vram_with_flags(
-                0, 0, 0x1_0000, 0x40_0000, 0x1000, 0, false, false, false
+                0, 0, 0x1_0000, 0x40_0000, 0x1000, 0xfe, true, false, true
             ),
             status::NOT_SUPPORTED
         );
+        // Map with pte_kind = 0xfe and verify exact MMU v1 PTE encoding in PRAMIN.
         assert_eq!(
-            eng.map_space_sysmem_with_flags(0, 0, 0x1_0000, 1, 0, 1, 0, false, true, false),
+            eng.map_space_vram_with_flags(
+                0, 0, 0x1_0000, 0x40_0000, 0x1000, 0xfe, false, false, false
+            ),
+            status::OK
+        );
+        let (pt, idx) = eng.nvd17_v1_pt(root, 0x1_0000, false).expect("small PT");
+        let pte_fe = mock.with(|m| m.read64(pt + idx * 8));
+        assert_eq!(
+            pte_fe,
+            mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: false,
+                encrypted: false,
+                phys_addr: 0x40_0000,
+                peer_id: 0,
+                volatile: false,
+                aperture: mmu_v1::PteAperture::VideoMemory,
+                lock: false,
+                kind: 0xfe,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            })
+        );
+        // Map with pte_kind = 0x46 and read_only = true.
+        assert_eq!(
+            eng.map_space_vram_with_flags(
+                0, 0, 0x2_0000, 0x41_0000, 0x1000, 0x46, true, false, false
+            ),
+            status::OK
+        );
+        let (pt2, idx2) = eng.nvd17_v1_pt(root, 0x2_0000, false).expect("small PT 2");
+        let pte_46 = mock.with(|m| m.read64(pt2 + idx2 * 8));
+        assert_eq!(
+            pte_46,
+            mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: true,
+                encrypted: false,
+                phys_addr: 0x41_0000,
+                peer_id: 0,
+                volatile: false,
+                aperture: mmu_v1::PteAperture::VideoMemory,
+                lock: false,
+                kind: 0x46,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            })
+        );
+        // Unmap clears both PTEs back to 0.
+        assert_eq!(
+            eng.unmap_in_pdb_checked(root, 0x1_0000, 0x2000, false),
+            status::OK
+        );
+        assert_eq!(mock.with(|m| m.read64(pt + idx * 8)), 0);
+        assert_eq!(
+            eng.unmap_in_pdb_checked(root, 0x2_0000, 0x1000, false),
+            status::OK
+        );
+        assert_eq!(mock.with(|m| m.read64(pt2 + idx2 * 8)), 0);
+        assert_eq!(
+            eng.unmap_in_pdb_checked(root, 0x1_0000, 0x1000, true),
             status::NOT_SUPPORTED
         );
-        assert_eq!(
-            eng.unmap_default_vram_checked(0, 0x1_0000, 0x1000, false),
-            status::NOT_SUPPORTED
-        );
-        assert_eq!(eng.vram_cursor, root);
 
-        // Insufficient VRAM for the 16 KiB Maxwell root fails cleanly with None.
+        // Insufficient VRAM for the 128 KiB Maxwell root fails cleanly with None.
         let mut oom_eng = LiveEngine::new();
         oom_eng.active = true;
         oom_eng.pci = mock.pci();
         oom_eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
         oom_eng.vram_floor = 0x1000_0000;
-        oom_eng.vram_cursor = 0x1000_3000;
+        oom_eng.vram_cursor = 0x1001_0000;
         assert_eq!(oom_eng.default_page_dir(0), None);
-        assert_eq!(oom_eng.vram_cursor, 0x1000_3000);
+        assert_eq!(oom_eng.vram_cursor, 0x1001_0000);
         eng.clear_and_free();
     }
 

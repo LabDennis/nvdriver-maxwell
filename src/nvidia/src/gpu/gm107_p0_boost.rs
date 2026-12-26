@@ -882,13 +882,59 @@ pub fn boost_gm107_k2200_p0(
             HUBK06_SOURCE_DIVIDER,
         )?;
         change(io, HUBK06_SOURCE, HUBK06_SOURCE_PLL, HUBK06_SOURCE_PLL)?;
-        Ok(())
+        verify_k2200_post_boost(
+            io,
+            saved.inner.entry_coeff,
+            target.gpc_n,
+            target.gpc_sdm,
+            target.xbar_coeff,
+            target.sys_coeff,
+            target.pwm_duty,
+        )
     })();
     if let Err(cause) = run {
         let recovery = restore_gm107_k2200_p0(io, saved, &mut delay_us);
         return Err(K2200BoostError::Transition { cause, recovery });
     }
     Ok(saved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_k2200_post_boost(
+    io: &mut impl RegisterIo,
+    entry_coeff: u32,
+    gpc_n: u32,
+    gpc_sdm: u8,
+    xbar_coeff: u32,
+    sys_coeff: u32,
+    pwm_duty: u32,
+) -> Result<(), ClockError> {
+    let expected_gpc_coeff = (entry_coeff & !((0x3f << 16) | 0xff00)) | (1 << 16) | (gpc_n << 8);
+    let sdm_byte = u32::from(gpc_sdm);
+    let expected_sdm = 0x0200_0000 | (sdm_byte << 8) | sdm_byte;
+    for (offset, mask, value) in [
+        (GPC_COEFF, u32::MAX, expected_gpc_coeff),
+        (GPC_UPDATE, UPDATE_SETUP | UPDATE_TRIGGER, 0),
+        (GPC_SDM, u32::MAX, expected_sdm),
+        (GPC_PLL, PLL_ACTIVE, PLL_ACTIVE),
+        (GPC_SOURCE, u32::MAX, 0x1000_0003),
+        (HUBK07_PLL, PLL_ACTIVE, PLL_ENABLE | PLL_SYNC | PLL_LOCKED),
+        (HUBK07_PLL + 4, u32::MAX, xbar_coeff),
+        (HUBK07_SOURCE, u32::MAX, 0x3000_0003),
+        (HUBK06_PLL, PLL_ACTIVE, PLL_ENABLE | PLL_SYNC | PLL_LOCKED),
+        (HUBK06_PLL + 4, u32::MAX, sys_coeff),
+        (HUBK06_DIVIDER, u32::MAX, 0x8120_0002),
+        (HUBK06_SOURCE, u32::MAX, 0x6000_0103),
+        (
+            MUX,
+            GPC_MUX_BIT | HUBK07_MUX_BIT,
+            GPC_MUX_BIT | HUBK07_MUX_BIT,
+        ),
+        (PWM_DUTY, u32::MAX, pwm_duty),
+    ] {
+        check(io, offset, mask, value)?;
+    }
+    Ok(())
 }
 
 /// Restores Quadro K2200 fallback routes, disables PLLs, and restores the captured idle
@@ -1156,7 +1202,15 @@ pub fn boost_gm107_k2200(
             HUBK06_SOURCE_DIVIDER,
         )?;
         change(io, HUBK06_SOURCE, HUBK06_SOURCE_PLL, HUBK06_SOURCE_PLL)?;
-        Ok(())
+        verify_k2200_post_boost(
+            io,
+            saved.inner.entry_coeff,
+            target.gpc_n,
+            target.gpc_sdm,
+            target.xbar_coeff,
+            target.sys_coeff,
+            target.pwm_duty,
+        )
     })();
     if let Err(cause) = run {
         let recovery = restore_gm107_k2200_p0(io, saved, &mut delay_us);

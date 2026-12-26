@@ -2520,7 +2520,7 @@ win_crc_notifier:
 			pr_warn("nvidia_rs_modeset: core push buffer setup (register_mem/alloc_ctxdma) failed\n");
 		}
 	} else if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
-		   dev->caps.window_channel_class != 0) {
+		   dev->caps.window_channel_class != 0 && dev->caps.max_windows != 0) {
 		pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed\n");
 	}
 

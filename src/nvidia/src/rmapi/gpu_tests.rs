@@ -39437,3 +39437,241 @@ fn fabric_probe_info_writes_only_the_state() {
         assert_eq!(params, expected, "{abi:?} {size}");
     }
 }
+
+#[test]
+fn maxwell_vulkan_rm_controls_and_va_geometry() {
+    let mut node = Box::new(Node::new());
+    node.gpus
+        .add(gsp_gpu(0, 0x100, 0x13ba, 0x1170_00a2))
+        .unwrap();
+    let facts = node.gpus.facts_mut(0x100).unwrap();
+    facts.gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0x1,
+        tpc_masks: [0x1f, 0, 0, 0, 0, 0, 0, 0],
+    });
+    facts.ce = CeState::Loaded(CeMapping::default_for_arch([0x110, 7, 0xa2]).unwrap());
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+
+    // 0x0080 with flags=0x100c (RETRY_PTE_ALLOC_IN_SYS | VASPACE_SIZE | MINIMIZE_PTETABLE_SIZE)
+    // and vaSize = 1 << 40 (exact GM107 40-bit VA space) preserves default_va_geometry.
+    let mut dev_params = device_block(client);
+    dev_params[16..20].copy_from_slice(&0x100cu32.to_le_bytes());
+    dev_params[24..32].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    dev_params[48] = 0;
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &dev_params);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let (st, zbc) = alloc(&mut node, &who, subdev, CLASS_GF100_ZBC_CLEAR, &[]);
+    assert_eq!(st, 0);
+
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let send = |node: &mut Node, obj: u32, cmd: u32, params: &mut [u8], nested: &mut [u8]| {
+        capability_control(
+            node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, obj],
+            cmd,
+            params,
+            nested,
+        )
+    };
+
+    // 0x801806 on hVASpace=0 returns 40-bit Ver1 geometry.
+    let mut va = [0u8; 192];
+    assert_eq!(
+        send(
+            &mut node,
+            device,
+            super::vaspace::CMD_VA_CAPS,
+            &mut va,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(word(&va, 0), 40);
+    assert_eq!(word(&va, 4), 27);
+
+    // 0x801104 (NV0080_CTRL_CMD_GR_GET_INFO) works on Maxwell instead of INVALID_POINTER (0x3d).
+    let mut gr_info = [0u8; 16];
+    gr_info[0..4].copy_from_slice(&1u32.to_le_bytes());
+    gr_info[8..16].copy_from_slice(&0x3000u64.to_le_bytes());
+    let mut nested = [0u8; 8];
+    assert_eq!(
+        send(
+            &mut node,
+            device,
+            super::ctrl_ext7::CMD_DEV_1104,
+            &mut gr_info,
+            &mut nested
+        ),
+        0
+    );
+    assert_eq!(word(&nested, 4), 1);
+
+    // 0x20801206 (GR_GET_ZCULL_INFO) matches stock GM107GL.
+    let mut zcull = [0u8; 40];
+    assert_eq!(
+        send(
+            &mut node,
+            subdev,
+            super::ctrl_ext3::CMD_GR12_1206,
+            &mut zcull,
+            &mut []
+        ),
+        0
+    );
+    let zcull_words: [u32; 10] = core::array::from_fn(|i| word(&zcull, i * 4));
+    assert_eq!(
+        zcull_words,
+        [0x50, 0x20, 0x400, 0x800, 0x20, 0x20, 0xc0, 0x10, 0x50, 0x40]
+    );
+
+    // 0x20802a03 (CE_GET_CAPS_V2): CE0=0x0360, CE2=0x0361.
+    let mut ce = [0u8; 8];
+    ce[0..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            subdev,
+            super::ctrl_ext6::CMD_CE_2A03,
+            &mut ce,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(u16::from_le_bytes([ce[4], ce[5]]), 0x0360);
+    ce = [0u8; 8];
+    ce[0..4].copy_from_slice(&11u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            subdev,
+            super::ctrl_ext6::CMD_CE_2A03,
+            &mut ce,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(u16::from_le_bytes([ce[4], ce[5]]), 0x0361);
+
+    // 0x20800147 (GPU_GET_ENGINE_PARTNERLIST): GR0 pairs with COPY2 (0xb).
+    let mut partners = [0u8; 144];
+    partners[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            subdev,
+            super::ctrl_ext3::CMD_GPU_0147,
+            &mut partners,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(word(&partners, 12), 1);
+    assert_eq!(word(&partners, 16), 0xb);
+
+    // 0x801707 (FIFO_GET_ENGINE_CONTEXT_PROPERTIES) for GRAPHICS_ZCULL (8).
+    let mut ctxp = [0u8; 12];
+    ctxp[0..4].copy_from_slice(&8u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            device,
+            super::ctrl_ext5::CMD_DEV_FIFO17_1707,
+            &mut ctxp,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(word(&ctxp, 4), 0x1000);
+    assert_eq!(word(&ctxp, 8), 0x102c0);
+
+    // 0x90960106 & 0x90960107 (ZBC clear table queries).
+    let mut zbc_sz = [0u8; 12];
+    zbc_sz[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            zbc,
+            super::ctrl_ext10::CMD_CLS_9096_0106,
+            &mut zbc_sz,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!((word(&zbc_sz, 0), word(&zbc_sz, 4)), (1, 15));
+    let mut zbc_ent = [0xffu8; 56];
+    zbc_ent[48..52].copy_from_slice(&2u32.to_le_bytes());
+    zbc_ent[52..56].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            zbc,
+            super::ctrl_ext10::CMD_CLS_9096_0107,
+            &mut zbc_ent,
+            &mut []
+        ),
+        0
+    );
+    assert!(zbc_ent[..44].iter().all(|&b| b == 0));
+    assert_eq!(word(&zbc_ent, 48), 2);
+    assert_eq!(word(&zbc_ent, 52), 1);
+
+    // 0x20800301 (EVENT_SET_NOTIFICATION): action <= 2 OK, else INVALID_ARGUMENT.
+    let mut ev = [0u8; 20];
+    ev[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            subdev,
+            super::ctrl_ext7::CMD_SUBDEV_0301,
+            &mut ev,
+            &mut []
+        ),
+        0
+    );
+    ev[4..8].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            subdev,
+            super::ctrl_ext7::CMD_SUBDEV_0301,
+            &mut ev,
+            &mut []
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // 0x20801208 (GR_CTXSW_ZCULL_BIND): rejects missing channel handle and bad mode.
+    let mut bind = [0u8; 24];
+    bind[4..8].copy_from_slice(&0xdead_0001u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            subdev,
+            super::ctrl_ext6::CMD_GR_1208,
+            &mut bind,
+            &mut []
+        ),
+        status::INVALID_OBJECT_HANDLE.0
+    );
+    bind[16..20].copy_from_slice(&5u32.to_le_bytes());
+    assert_eq!(
+        send(
+            &mut node,
+            subdev,
+            super::ctrl_ext6::CMD_GR_1208,
+            &mut bind,
+            &mut []
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+}

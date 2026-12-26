@@ -10755,3 +10755,52 @@ fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
         assert_eq!(clear(&mut world, 0, sms), 0);
     }
 }
+
+#[test]
+fn kepler_channel_a06f_and_disp_sf_user_class_engine_id() {
+    let mut gm107 = GpuFacts::new(0x1170_00a2, 0x13ba_10de, 0x1097_10de, 0xa2);
+    gm107.video = v100().facts.unwrap().video;
+    let mut world = World::bare();
+    world.node.gpus.set_facts(GPU, gm107).unwrap();
+    let client = world.client;
+    world.populate(client);
+    world.engine.kernel.channel_blocks = 0b11;
+
+    world.compute_group(TSG, SHARE);
+    let mut ch_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    ch_params.userd = 0;
+    ch_params.userd_offset = 0;
+    let ch_params = ch_params.bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_KEPLER, &ch_params)
+            .0,
+        0
+    );
+
+    let sf_user = 0x5c00_0090;
+    assert_eq!(
+        world
+            .alloc(CH0, sf_user, gpu::CLASS_GF100_DISP_SF_USER, &[0u8; 12])
+            .0,
+        0
+    );
+
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&sf_user.to_le_bytes());
+    let (st, out) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &params);
+    assert_eq!(st, 0);
+    assert_eq!(word(&out, 4), gpu::CLASS_GF100_DISP_SF_USER);
+    assert_eq!(word(&out, 8), gpu::CLASS_GF100_DISP_SF_USER);
+    assert_eq!(word(&out, 12), 0x22);
+
+    // 0x20801208 validates the live channel handle cleanly.
+    let mut bind = [0u8; 24];
+    bind[4..8].copy_from_slice(&CH0.to_le_bytes());
+    assert_eq!(
+        world
+            .control(SUBDEVICE, crate::rmapi::ctrl_ext6::CMD_GR_1208, &bind)
+            .0,
+        0
+    );
+}

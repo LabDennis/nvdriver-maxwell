@@ -41,6 +41,7 @@ use nv_rs_abi::NvStatus;
 pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
+pub const CLASS_CHANNEL_KEPLER: u32 = 0xa06f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
@@ -3242,7 +3243,7 @@ impl<A: RmAlloc> Table<A> {
         // or modifying any channel/runlist state: Pascal's has six bits, and
         // GM107's `NV_RAMRL_ENTRY_TSG_LENGTH_MAX` is 0x20.
         let max_members = match request.class {
-            CLASS_CHANNEL_MAXWELL => 32,
+            CLASS_CHANNEL_KEPLER | CLASS_CHANNEL_MAXWELL => 32,
             CLASS_CHANNEL_PASCAL => 63,
             _ => MAX_GROUP_CHANNELS,
         };
@@ -3393,24 +3394,29 @@ impl<A: RmAlloc> Table<A> {
         let mut pascal_bar1_userd = false;
         let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) =
             if userd_memory == 0 {
-                if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                if matches!(
+                    request.class,
+                    CLASS_CHANNEL_KEPLER | CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
+                ) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                    let (base, userd) =
-                        if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
-                            match engine.pascal_userd_slot(request.gpu, id) {
-                                Ok(Some(slot)) => {
-                                    pascal_bar1_userd = true;
-                                    slot
-                                }
-                                Ok(None) => (slot_off, slot_off),
-                                Err(error) => {
-                                    cleanup_rm_group(self, engine);
-                                    return error;
-                                }
+                    let (base, userd) = if matches!(
+                        request.class,
+                        CLASS_CHANNEL_KEPLER | CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
+                    ) {
+                        match engine.pascal_userd_slot(request.gpu, id) {
+                            Ok(Some(slot)) => {
+                                pascal_bar1_userd = true;
+                                slot
                             }
-                        } else {
-                            (slot_off, slot_off)
-                        };
+                            Ok(None) => (slot_off, slot_off),
+                            Err(error) => {
+                                cleanup_rm_group(self, engine);
+                                return error;
+                            }
+                        }
+                    } else {
+                        (slot_off, slot_off)
+                    };
                     (base, userd, Aperture::Video, 0, 0, None)
                 } else {
                     cleanup_rm_group(self, engine);

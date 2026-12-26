@@ -2424,6 +2424,7 @@ pub const MAX_DEVICE_INSTANCE: u32 = 0x1f;
 const DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS: u32 = 0x4;
 const DEVICE_FLAG_VASPACE_SIZE: u32 = 0x8;
 const DEVICE_FLAG_RESTRICT_RANGE: u32 = 0x800;
+const DEVICE_FLAG_MINIMIZE_PTETABLE_SIZE: u32 = 0x1000;
 const DEVICE_FLAG_2000: u32 = 0x2000;
 const DEVICE_FLAG_4000: u32 = 0x4000;
 
@@ -12107,9 +12108,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.gpus.accessible(gpu_id, scope.caller) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
+        let default_va_bytes = 1u64 << vaspace::va_bits(self.mmu_format(gpu_id));
         let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
         let va_plain = flags == 0 && no_bounds;
-        let default_geometry = no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
+        let size_matches_default = if flags & DEVICE_FLAG_VASPACE_SIZE != 0 {
+            va_size == default_va_bytes
+        } else {
+            va_size == 0
+        };
+        let geom_allowed_flags = DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS
+            | DEVICE_FLAG_VASPACE_SIZE
+            | DEVICE_FLAG_MINIMIZE_PTETABLE_SIZE;
+        let default_geometry = va_start == 0
+            && va_limit == 0
+            && size_matches_default
+            && (flags & !geom_allowed_flags) == 0;
         let (default_space_id, default_pdb, default_va_geometry) =
             if share != 0 && share != object.client {
                 self.classes
@@ -13608,7 +13621,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .preempt(&mut *self.engine, client, handle, params)
                 }
                 (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
-                    classes.channels.class_engine_id(client, handle, params)
+                    let st = classes.channels.class_engine_id(client, handle, params);
+                    if st == status::OBJECT_NOT_FOUND && params.len() >= 16 {
+                        let obj = get(params, 0);
+                        if classes.find(client, obj).is_some_and(|e| {
+                            e.parent == handle
+                                && e.kind == Kind::BinaryApi
+                                && e.instance == CLASS_GF100_DISP_SF_USER
+                        }) {
+                            put(params, 4, CLASS_GF100_DISP_SF_USER);
+                            put(params, 8, CLASS_GF100_DISP_SF_USER);
+                            put(params, 12, 0x22); // NV2080_ENGINE_TYPE_SW
+                            status::OK
+                        } else {
+                            st
+                        }
+                    } else {
+                        st
+                    }
                 }
                 (Kind::Channel, channel::CMD_CHANNEL_SCHEDULE) => classes
                     .channels
@@ -14919,6 +14949,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
+            | channel::CLASS_CHANNEL_KEPLER
             | channel::CLASS_CHANNEL_MAXWELL
             | channel::CLASS_CHANNEL_PASCAL => self.gpfifo_channel(object, params, scope),
             channel::CLASS_COMPUTE
@@ -15503,6 +15534,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             || !matches!(
                 object.class,
                 channel::CLASS_CHANNEL
+                    | channel::CLASS_CHANNEL_KEPLER
                     | channel::CLASS_CHANNEL_MAXWELL
                     | channel::CLASS_CHANNEL_PASCAL
             )
@@ -16932,6 +16964,39 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, mask);
                 status::OK
             }
+            ctrl_ext6::CMD_CE_2A03 if matches!(gpu.arch()[0], 0x110 | 0x120) => {
+                if params.len() < 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let eng = get(params, 0);
+                if !(9..19).contains(&eng) {
+                    return status::NOT_SUPPORTED;
+                }
+                let mapping = match gpu.ce {
+                    CeState::Loaded(mapping) => mapping,
+                    CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
+                        Some(mapping) => mapping,
+                        None => return status::NOT_SUPPORTED,
+                    },
+                    CeState::NotLoaded => return status::NOT_SUPPORTED,
+                    CeState::Invalidated => return status::INVALID_STATE,
+                };
+                let mut all = [0u8; 136];
+                let st =
+                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, &mut all);
+                if st != status::OK {
+                    return st;
+                }
+                let idx = (eng - 9) as usize;
+                if (all[0x80] as usize & (1usize << idx)) == 0 {
+                    return status::NOT_SUPPORTED;
+                }
+                params[4] = all[2 * idx];
+                params[5] = all[2 * idx + 1];
+                params[6] = 0;
+                params[7] = 0;
+                status::OK
+            }
             CMD_CE_ALL_CAPS => match gpu.ce {
                 CeState::Loaded(mapping) => {
                     ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
@@ -17121,10 +17186,114 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
-            CMD_GR_INFO => match &gpu.gr_fs {
+            ctrl_ext7::CMD_DEV_1104 | CMD_GR_INFO => match &gpu.gr_fs {
                 Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
                 None => status::NOT_SUPPORTED,
             },
+            // NV2080_CTRL_CMD_GR_GET_ZCULL_INFO (40 B): stock 580.178.04 GM107GL geometry.
+            ctrl_ext3::CMD_GR12_1206
+                if matches!(gpu.arch()[0], 0x110 | 0x120) && gpu.gr_fs.is_some() =>
+            {
+                if params.len() < 40 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                const GM107_ZCULL_INFO: [u32; 10] =
+                    [0x50, 0x20, 0x400, 0x800, 0x20, 0x20, 0xc0, 0x10, 0x50, 0x40];
+                for (i, &w) in GM107_ZCULL_INFO.iter().enumerate() {
+                    put(params, i * 4, w);
+                }
+                status::OK
+            }
+            // NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND (24 B).
+            ctrl_ext6::CMD_GR_1208 if matches!(gpu.arch()[0], 0x110 | 0x120) => {
+                if params.len() < 24 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let raw_client = get(params, 0);
+                if raw_client != 0 && raw_client != object.client {
+                    return status::INVALID_ARGUMENT;
+                }
+                let target_client = if raw_client == 0 {
+                    object.client
+                } else {
+                    raw_client
+                };
+                let h_chan = get(params, 4);
+                let zcull_mode = get(params, 16);
+                if zcull_mode > 4 {
+                    return status::INVALID_ARGUMENT;
+                }
+                match self.classes.find(target_client, h_chan) {
+                    Some(e) if matches!(e.kind, Kind::Channel | Kind::ChannelGroup) => status::OK,
+                    _ => status::INVALID_OBJECT_HANDLE,
+                }
+            }
+            // NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST (144 B): GR0 pairs with COPY2 (GRCE).
+            ctrl_ext3::CMD_GPU_0147 if matches!(gpu.arch()[0], 0x110 | 0x120) => {
+                if params.len() < 20 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let engine_type = get(params, 0);
+                if engine_type == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+                clear(&mut params[12..]);
+                if engine_type == 1 {
+                    put(params, 12, 1);
+                    put(params, 16, 0xb);
+                }
+                status::OK
+            }
+            // NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES (12 B): GRAPHICS_ZCULL (8).
+            ctrl_ext5::CMD_DEV_FIFO17_1707 if matches!(gpu.arch()[0], 0x110 | 0x120) => {
+                if params.len() < 12 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if get(params, 0) == 8 {
+                    put(params, 4, 0x1000);
+                    put(params, 8, 0x102c0);
+                    status::OK
+                } else {
+                    super::dispatch_extended(method.id, params).unwrap_or(status::NOT_SUPPORTED)
+                }
+            }
+            // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION (20 B).
+            ctrl_ext7::CMD_SUBDEV_0301 if matches!(gpu.arch()[0], 0x110 | 0x120) => {
+                if params.len() < 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if get(params, 4) <= 2 {
+                    status::OK
+                } else {
+                    status::INVALID_ARGUMENT
+                }
+            }
+            // GF100_ZBC_CLEAR (0x9096) table queries on Maxwell.
+            ctrl_ext10::CMD_CLS_9096_0106
+                if object.class == CLASS_GF100_ZBC_CLEAR
+                    && matches!(gpu.arch()[0], 0x110 | 0x120) =>
+            {
+                if params.len() < 12 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if (1..=3).contains(&get(params, 8)) {
+                    put(params, 0, 1);
+                    put(params, 4, 15);
+                    status::OK
+                } else {
+                    status::INVALID_ARGUMENT
+                }
+            }
+            ctrl_ext10::CMD_CLS_9096_0107
+                if object.class == CLASS_GF100_ZBC_CLEAR
+                    && matches!(gpu.arch()[0], 0x110 | 0x120) =>
+            {
+                if params.len() < 56 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                clear(&mut params[..44]);
+                status::OK
+            }
             // On GV100 the live engine is published after GR load and a successful golden save.
             // Attach-time GPC/TPC masks alone do not provide the KernelGraphics static info.
             ctrl_ext3::CMD_DEV_GR_1102 if gpu.is_gv100() => gr_caps_v1(

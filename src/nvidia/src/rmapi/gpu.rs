@@ -16981,18 +16981,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     CeState::NotLoaded => return status::NOT_SUPPORTED,
                     CeState::Invalidated => return status::INVALID_STATE,
                 };
-                let mut all = [0u8; 136];
-                let st =
-                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, &mut all);
-                if st != status::OK {
-                    return st;
+                let mut present = (!mapping.stubbed()) & 0x07;
+                if present == 0 {
+                    present = if gpu.arch()[0] == 0x110 || gpu.arch()[1] == 6 {
+                        0x05
+                    } else {
+                        0x07
+                    };
                 }
                 let idx = (eng - 9) as usize;
-                if (all[0x80] as usize & (1usize << idx)) == 0 {
+                if idx >= 3 || (present >> idx) & 1 == 0 {
                     return status::NOT_SUPPORTED;
                 }
-                params[4] = all[2 * idx];
-                params[5] = all[2 * idx + 1];
+                let cap: u16 = if idx == 2 { 0x0361 } else { 0x0360 };
+                params[4] = (cap & 0xff) as u8;
+                params[5] = (cap >> 8) as u8;
                 params[6] = 0;
                 params[7] = 0;
                 status::OK

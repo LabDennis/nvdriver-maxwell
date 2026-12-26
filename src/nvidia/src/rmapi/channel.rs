@@ -82,15 +82,20 @@ pub const fn is_compute_class(class: u32) -> bool {
     )
 }
 
-/// Compute classes from Pascal (`0xc0c0`/`0xc1c0`) through Blackwell (`0xc3c0..=0xcfc0`):
-/// the MMU-v2 compute classes stock 580.196.07 `_nv041217rm` (`kgrobjSetComputeMmio`) ->
-/// `_nv041180rm` (`kgrobjGetClassType == 3`) gives a DMA-mappable 4 KiB `SMSKED_MESSAGE`
-/// MMIO page. Maxwell (`0xb0c0`/`0xb1c0`) stays excluded until `LiveEngine` supports
-/// MMU-v1 VRAM mappings (`map_space_vram_with_flags`).
+/// Compute classes from Maxwell (`0xb0c0`/`0xb1c0`) and Pascal (`0xc0c0`/`0xc1c0`) through
+/// Blackwell (`0xc3c0..=0xcfc0`): compute classes stock 580.196.07 `_nv041217rm`
+/// (`kgrobjSetComputeMmio`) -> `_nv041180rm` (`kgrobjGetClassType == 3`) gives a DMA-mappable
+/// 4 KiB `SMSKED_MESSAGE` MMIO page (`LiveEngine::map_vram_in_pdb_full` supports Maxwell MMU-v1
+/// with `NV_MMU_PTE_KIND_SMSKED_MESSAGE = 0xca`).
 #[inline]
 pub const fn is_compute_mmio_class(class: u32) -> bool {
-    matches!(class, CLASS_COMPUTE_PASCAL_A | CLASS_COMPUTE_PASCAL_B)
-        || (class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0)
+    matches!(
+        class,
+        CLASS_COMPUTE_MAXWELL_A
+            | CLASS_COMPUTE_MAXWELL_B
+            | CLASS_COMPUTE_PASCAL_A
+            | CLASS_COMPUTE_PASCAL_B
+    ) || (class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0)
 }
 
 #[inline]

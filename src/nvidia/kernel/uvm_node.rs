@@ -70,6 +70,19 @@ unsafe extern "C" {
         dma_addr: u64,
     );
     fn nv_rs_uvm_write64_sized(cpu_ptr: *mut c_void, bytes: u32, offset: u32, val: u64);
+    fn nv_rs_uvm_write64_batch_sized(
+        cpu_ptr: *mut c_void,
+        bytes: u32,
+        first_offset: u32,
+        vals: *const u64,
+        count: u32,
+    );
+    fn nv_rs_uvm_zero64_batch_sized(
+        cpu_ptr: *mut c_void,
+        bytes: u32,
+        first_offset: u32,
+        count: u32,
+    );
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
@@ -2290,6 +2303,7 @@ impl SysmemPageTree {
 
     /// Writes one 128 KiB Maxwell PTE from the v2 PTE of its first 4 KiB page.
     /// Returns false (nothing written) if not 128 KiB mode, misaligned, or any covered 4 KiB PTE is live.
+    #[allow(dead_code)]
     fn write_pte_v1_big(&mut self, va: u64, pte: u64) -> bool {
         if self.v1 != Some(true)
             || va & (PAGE_128K - 1) != 0
@@ -2300,6 +2314,12 @@ impl SysmemPageTree {
         let Some(v1) = v1_pte_from_v2(pte) else {
             return false;
         };
+        // Maxwell MMU v1 only permits VIDEO (0) / PEER (1) in big PTEs; SYS_COHERENT (2) /
+        // SYS_NON_COHERENT (3) fault with UNSUPPORTED_APERTURE (0xa), matching NVIDIA
+        // `uvm_maxwell.c` `can_map_sysmem_with_large_pages = false`.
+        if ((v1 >> 33) & 3) >= 2 {
+            return false;
+        }
         let (pde, ip) = v1_indices(va, true);
         if let Some(pt) = self.find_child(0, pde) {
             let page = self.pages.as_slice()[pt];
@@ -2317,6 +2337,174 @@ impl SysmemPageTree {
         let page = self.pages.as_slice()[bt];
         unsafe { nv_rs_uvm_write64_sized(page.cpu, page.bytes, bi * 8, v1) };
         true
+    }
+
+    /// Writes up to `count` contiguous 128 KiB Maxwell MMU v1 big PTEs starting at `va`
+    /// using 32-entry (`256 B`) batched stores. Stops cleanly before any occupied 4 KiB
+    /// slot or unconvertible PTE and returns how many 128 KiB big pages were written.
+    #[inline(never)]
+    fn write_pte_v1_big_run(
+        &mut self,
+        va: u64,
+        count: u64,
+        mut make_v2_pte: impl FnMut(u64) -> u64,
+    ) -> u64 {
+        if self.v1 != Some(true) || (va & (PAGE_128K - 1)) != 0 || count == 0 {
+            return 0;
+        }
+        let mut buf = mem::MaybeUninit::<[u64; 32]>::uninit();
+        let buf_ptr = buf.as_mut_ptr().cast::<u64>();
+        let mut done = 0u64;
+        while done < count {
+            let cur_va = va.wrapping_add(done * PAGE_128K);
+            if cur_va >> mmu_v1::NUM_VA_BITS != 0 {
+                break;
+            }
+            let slot = (cur_va >> 27) as u16;
+            let mut bi = ((cur_va >> 17) & 0x3ff) as u32;
+            let small_pt = self.find_child(0, slot);
+            let mut bt_opt = self.v1_big_child(slot);
+            let in_pde = (1024 - u64::from(bi)).min(count - done);
+            let mut pde_done = 0u64;
+            let mut stop_all = false;
+            while pde_done < in_pde {
+                let batch_cap = (in_pde - pde_done).min(32) as usize;
+                let start_bi = bi;
+                let mut batch_len = 0usize;
+                for k in 0..batch_cap {
+                    if let Some(pt) = small_pt {
+                        let page = self.pages.as_slice()[pt];
+                        let ip = (start_bi + k as u32) * 32;
+                        let mut busy = false;
+                        for j in 0..32u32 {
+                            // SAFETY: `pt` is a live 128 KiB-mode small table covering 32768 u64s.
+                            if unsafe {
+                                ptr::read_volatile(page.cpu.cast::<u64>().add((ip + j) as usize))
+                            } != 0
+                            {
+                                busy = true;
+                                break;
+                            }
+                        }
+                        if busy {
+                            stop_all = true;
+                            break;
+                        }
+                    }
+                    let Some(v1) = v1_pte_from_v2(make_v2_pte(done + k as u64)) else {
+                        stop_all = true;
+                        break;
+                    };
+                    // Maxwell MMU v1 only permits VIDEO (0) / PEER (1) in big PTEs; SYS_COHERENT (2) /
+                    // SYS_NON_COHERENT (3) fault with UNSUPPORTED_APERTURE (0xa), matching NVIDIA
+                    // `uvm_maxwell.c` `can_map_sysmem_with_large_pages = false`.
+                    if ((v1 >> 33) & 3) >= 2 {
+                        stop_all = true;
+                        break;
+                    }
+                    // SAFETY: `k < batch_cap <= 32` inside `buf`.
+                    unsafe { ptr::write(buf_ptr.add(batch_len), v1) };
+                    batch_len += 1;
+                }
+                if batch_len > 0 {
+                    let bt = match bt_opt {
+                        Some(bt) => bt,
+                        None => {
+                            let Some(bt) = self.v1_big_or_alloc(slot) else {
+                                return done;
+                            };
+                            bt_opt = Some(bt);
+                            bt
+                        }
+                    };
+                    let bpage = self.pages.as_slice()[bt];
+                    // SAFETY: `buf[..batch_len]` is initialized and within `bpage.bytes`.
+                    unsafe {
+                        nv_rs_uvm_write64_batch_sized(
+                            bpage.cpu,
+                            bpage.bytes,
+                            start_bi * 8,
+                            buf_ptr.cast_const(),
+                            batch_len as u32,
+                        );
+                    }
+                    done += batch_len as u64;
+                    pde_done += batch_len as u64;
+                    bi += batch_len as u32;
+                }
+                if stop_all {
+                    return done;
+                }
+            }
+        }
+        done
+    }
+
+    /// Writes up to `count` contiguous 4 KiB Maxwell MMU v1 PTEs starting at `va`
+    /// using 32-entry (`256 B`) batched stores. Returns the number of 4 KiB pages written.
+    #[inline(never)]
+    fn write_pte_v1_4k_run(
+        &mut self,
+        va: u64,
+        count: u64,
+        mut make_v2_pte: impl FnMut(u64) -> u64,
+    ) -> u64 {
+        let Some(big_128k) = self.v1 else {
+            return 0;
+        };
+        if count == 0 {
+            return 0;
+        }
+        let pt_entries = 1u64 << mmu_v1::index_bits(1, mmu_v1::PAGE_4K, big_128k);
+        let mut buf = mem::MaybeUninit::<[u64; 32]>::uninit();
+        let buf_ptr = buf.as_mut_ptr().cast::<u64>();
+        let mut done = 0u64;
+        while done < count {
+            let cur_va = va.wrapping_add(done * PAGE_4K);
+            if cur_va >> mmu_v1::NUM_VA_BITS != 0 {
+                break;
+            }
+            let (slot, mut ip) = v1_indices(cur_va, big_128k);
+            let Some(pt) = self.find_or_alloc_child(0, slot, 1) else {
+                break;
+            };
+            let in_pde = (pt_entries - u64::from(ip)).min(count - done);
+            let mut pde_done = 0u64;
+            while pde_done < in_pde {
+                let batch_cap = (in_pde - pde_done).min(32) as usize;
+                let mut batch_len = 0usize;
+                let mut stop_all = false;
+                for k in 0..batch_cap {
+                    let Some(v1) = v1_pte_from_v2(make_v2_pte(done + k as u64)) else {
+                        stop_all = true;
+                        break;
+                    };
+                    // SAFETY: `k < batch_cap <= 32` inside `buf`.
+                    unsafe { ptr::write(buf_ptr.add(batch_len), v1) };
+                    batch_len += 1;
+                }
+                if batch_len > 0 {
+                    let page = self.pages.as_slice()[pt];
+                    // SAFETY: `buf[..batch_len]` is initialized and within `page.bytes`.
+                    unsafe {
+                        nv_rs_uvm_write64_batch_sized(
+                            page.cpu,
+                            page.bytes,
+                            ip * 8,
+                            buf_ptr.cast_const(),
+                            batch_len as u32,
+                        );
+                    }
+                    done += batch_len as u64;
+                    pde_done += batch_len as u64;
+                    ip += batch_len as u32;
+                }
+                if stop_all {
+                    return done;
+                }
+            }
+        }
+        done
     }
 
     /// Writes one 4 KiB Maxwell MMU v1 PTE from a v2 PTE.
@@ -2783,12 +2971,12 @@ impl SysmemPageTree {
         mut make_raw_pte: impl FnMut(u64) -> u64,
     ) -> Result<(), u64> {
         if self.v1.is_some() {
-            for i in 0..pages {
-                if !self.write_pte_v1(va + i * PAGE_4K, make_raw_pte(i)) {
-                    return Err(i);
-                }
-            }
-            return Ok(());
+            let written = self.write_pte_v1_4k_run(va, pages, make_raw_pte);
+            return if written == pages {
+                Ok(())
+            } else {
+                Err(written)
+            };
         }
         let mut buf = mem::MaybeUninit::<[u64; 64]>::uninit();
         let base_ptr = buf.as_mut_ptr().cast::<u64>();
@@ -3301,13 +3489,42 @@ impl SysmemPageTree {
                 if va >> mmu_v1::NUM_VA_BITS != 0 {
                     break;
                 }
-                let slot = v1_indices(va, big_128k).0;
-                if self.find_child(0, slot).is_none() && self.v1_big_child(slot).is_none() {
-                    cur = ((va | (span - 1)) + 1).saturating_sub(base);
-                    continue;
+                let (slot, first_ip) = v1_indices(va, big_128k);
+                let pde_end = (va | (span - 1)).wrapping_add(1);
+                let chunk_bytes = (length - cur).min(pde_end.wrapping_sub(va));
+                let n_4k = (chunk_bytes / PAGE_4K) as u32;
+                if n_4k > 0 {
+                    if let Some(pt) = self.find_child(0, slot) {
+                        let page = self.pages.as_slice()[pt];
+                        // SAFETY: `pt` covers all `n_4k` slots within this PDE span.
+                        unsafe {
+                            nv_rs_uvm_zero64_batch_sized(
+                                page.cpu,
+                                page.bytes,
+                                first_ip * 8,
+                                n_4k,
+                            );
+                        }
+                    }
+                    if let Some(bt) = self.v1_big_child(slot) {
+                        let big_shift = if big_128k { 17 } else { 16 };
+                        let first_bi = ((va >> big_shift) & 0x3ffu64) as u32;
+                        let last_bi =
+                            (((va + (u64::from(n_4k) - 1) * PAGE_4K) >> big_shift) & 0x3ffu64)
+                                as u32;
+                        let bpage = self.pages.as_slice()[bt];
+                        // SAFETY: `bt` covers `[first_bi, last_bi]` within this PDE span.
+                        unsafe {
+                            nv_rs_uvm_zero64_batch_sized(
+                                bpage.cpu,
+                                bpage.bytes,
+                                first_bi * 8,
+                                last_bi - first_bi + 1,
+                            );
+                        }
+                    }
                 }
-                let _ = self.unmap_page_4k_in(va, tlb);
-                cur += PAGE_4K;
+                cur += chunk_bytes;
             }
             return true;
         }
@@ -4509,12 +4726,14 @@ where
             }
         };
         if tree.v1.is_some() {
-            for k in 0..n {
-                let dma_k = window_page_dma(win_contig_dma, dma_buf, k);
-                let raw = mmu_v2::make_pte_4k_kind(dma_k, false, prot, cached, kind);
-                if !tree.write_pte_v1(va + (k as u64) * PAGE_4K, raw) {
-                    return Err(host_pte_no_mem(cur + (k as u64) * PAGE_4K));
-                }
+            // Maxwell MMU v1 hardware only permits 4 KiB PTEs for sysmem (`can_map_sysmem_with_large_pages = false`
+            // in NVIDIA `uvm_maxwell.c`); big PTEs with SYS aperture fault with `UNSUPPORTED_APERTURE` (0xa).
+            let written = tree.write_pte_v1_4k_run(va, n as u64, |k| {
+                let dma_k = window_page_dma(win_contig_dma, dma_buf, k as usize);
+                mmu_v2::make_pte_4k_kind(dma_k, false, prot, cached, kind)
+            });
+            if written < n as u64 {
+                return Err(host_pte_no_mem(cur + written * PAGE_4K));
             }
             cur += (n as u64) * PAGE_4K;
             continue;
@@ -4760,6 +4979,23 @@ fn map_peer_bar1(
         prot
     };
     let mut cur = 0u64;
+    if tree.v1.is_some() {
+        // Maxwell MMU v1 Direct BAR1 peer mappings use `SYSTEM_NON_COHERENT_MEMORY` (aperture 3),
+        // which hardware only permits in 4 KiB PTEs; batch in 32-entry runs instead of 4 KiB loops.
+        let total_4k = length / PAGE_4K;
+        let written = tree.write_pte_v1_4k_run(base, total_4k, |j| {
+            mmu_v2::make_pte_sys_non_coherent_4k_kind(
+                bus + j * PAGE_4K,
+                p,
+                false,
+                mmu_v2::PTE_KIND_PITCH,
+            )
+        });
+        if written < total_4k {
+            return Err((written * PAGE_4K, status::NO_MEMORY));
+        }
+        return Ok(());
+    }
     while cur < length {
         if (base + cur) & (PAGE_2M - 1) == 0
             && (bus + cur) & (PAGE_2M - 1) == 0
@@ -5140,9 +5376,12 @@ fn map_external_vram_segment(
             && (phys & (PAGE_128K - 1)) == 0
             && (seg_len - seg_off) >= PAGE_128K
         {
-            let pte = mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind);
-            if tree.write_pte_v1_big(va, pte) {
-                seg_off += PAGE_128K;
+            let max_big = (seg_len - seg_off) / PAGE_128K;
+            let mapped = tree.write_pte_v1_big_run(va, max_big, |w| {
+                mmu_v2::make_pte_4k_kind(phys + w * PAGE_128K, true, prot, cached, kind)
+            });
+            if mapped > 0 {
+                seg_off += mapped * PAGE_128K;
                 continue;
             }
         }
@@ -25576,6 +25815,167 @@ mod tests {
         ];
         let _ = tree.init(0, 0, 0);
         assert_eq!(tree.direct_bar1_peers, [(0, 0); 8]);
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[test]
+    fn maxwell_v1_128k_big_page_peer_bar1_sysmem_fallback_and_batch_unmap() {
+        let mut tree = SysmemPageTree::new();
+        tree.v1 = Some(true);
+        let root_idx = tree.alloc_page(0).expect("alloc v1 root");
+        assert_eq!(root_idx, 0);
+        tree.active = true;
+
+        // 1. Local VRAM 512 KiB aligned run promotes to 4x 128 KiB big PTEs (aperture=0).
+        let vram_va = 0x0800_0000u64;
+        let vram_phys = 0x0020_0000u64;
+        let vram_len = 4 * PAGE_128K;
+        assert!(map_external_vram_segment(
+            &mut tree,
+            vram_va,
+            vram_phys,
+            vram_len,
+            false,
+            0,
+            Protection::ReadWrite,
+            true,
+            mmu_v2::PTE_KIND_PITCH,
+        )
+        .is_ok());
+        let slot = (vram_va >> 27) as u16;
+        assert!(tree.find_child(0, slot).is_none(), "pure 128K VRAM must not allocate small PT");
+        let bt = tree.v1_big_child(slot).expect("big PT allocated for local VRAM");
+        let bpage = tree.pages.as_slice()[bt];
+        for i in 0..4u32 {
+            let pte = unsafe { ptr::read_volatile(bpage.cpu.cast::<u64>().add(i as usize)) };
+            assert_ne!(pte & 1, 0, "big PTE {i} must be valid");
+            assert_eq!((pte >> 33) & 3, 0, "local VRAM must use aperture=0");
+            assert_eq!(
+                ((pte >> 4) & 0x01ff_ffff) << 12,
+                vram_phys + u64::from(i) * PAGE_128K
+            );
+        }
+
+        // 2. write_pte_v1_big_run refuses SYS_COHERENT (aperture=2) and SYS_NON_COHERENT (aperture=3).
+        let reject_va = vram_va + vram_len;
+        assert_eq!(
+            tree.write_pte_v1_big_run(reject_va, 2, |w| {
+                mmu_v2::make_pte_4k_kind(0x0100_0000 + w * PAGE_128K, false, Protection::ReadWrite, true, 0)
+            }),
+            0,
+            "big PTE writer must reject SYS_COHERENT (aperture=2)"
+        );
+        assert_eq!(
+            tree.write_pte_v1_big_run(reject_va, 2, |w| {
+                mmu_v2::make_pte_sys_non_coherent_4k_kind(
+                    0x38_0060_0000 + w * PAGE_128K,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_PITCH,
+                )
+            }),
+            0,
+            "big PTE writer must reject SYS_NON_COHERENT (aperture=3)"
+        );
+        assert_eq!(
+            unsafe { ptr::read_volatile(bpage.cpu.cast::<u64>().add(4)) },
+            0,
+            "rejected sysmem big PTE must leave big PT entry zero"
+        );
+
+        // 3. Peer BAR1 (aperture=3, 256 KiB) and Contiguous Sysmem (aperture=2, 256 KiB)
+        //    must use batched 4 KiB PTEs in the small PT and leave big PT slots zero.
+        let peer_va = reject_va;
+        let peer_bus = 0x38_0060_0000u64;
+        let peer_len = 2 * PAGE_128K;
+        assert!(map_peer_bar1(
+            &mut tree,
+            peer_va,
+            peer_bus,
+            peer_len,
+            Protection::ReadWriteAtomic,
+        )
+        .is_ok());
+        let sys_va = peer_va + peer_len;
+        let sys_dma = 0x0100_0000u64;
+        let sys_len = 2 * PAGE_128K;
+        let mut dma_buf = [0u64; 512];
+        assert!(map_external_sysmem_runs_source(
+            &mut tree,
+            &mut dma_buf,
+            sys_va,
+            sys_len,
+            0,
+            Protection::ReadWrite,
+            true,
+            mmu_v2::PTE_KIND_PITCH,
+            SysmemDmaSource::<fn(u64, &mut [u64]) -> u32>::Contiguous(sys_dma),
+        )
+        .is_ok());
+        for bi in 4..8usize {
+            assert_eq!(
+                unsafe { ptr::read_volatile(bpage.cpu.cast::<u64>().add(bi)) },
+                0,
+                "Peer BAR1 and Sysmem must leave big PT slot {bi} zero"
+            );
+        }
+        let small_pt = tree.find_child(0, slot).expect("small PT allocated for Peer BAR1/Sysmem");
+        let spage = tree.pages.as_slice()[small_pt];
+        let peer_ip = v1_indices(peer_va, true).1;
+        for i in 0..64u32 {
+            let pte =
+                unsafe { ptr::read_volatile(spage.cpu.cast::<u64>().add((peer_ip + i) as usize)) };
+            assert_ne!(pte & 1, 0, "peer 4K PTE {i} must be valid");
+            assert_eq!((pte >> 33) & 3, 3, "peer BAR1 must use aperture=3");
+            assert_eq!(
+                ((pte >> 4) & 0x0fff_ffff) << 12,
+                peer_bus + u64::from(i) * PAGE_4K
+            );
+        }
+        let sys_ip = v1_indices(sys_va, true).1;
+        for i in 0..64u32 {
+            let pte =
+                unsafe { ptr::read_volatile(spage.cpu.cast::<u64>().add((sys_ip + i) as usize)) };
+            assert_ne!(pte & 1, 0, "sysmem 4K PTE {i} must be valid");
+            assert_eq!((pte >> 33) & 3, 2, "sysmem must use aperture=2");
+            assert_eq!(
+                ((pte >> 4) & 0x0fff_ffff) << 12,
+                sys_dma + u64::from(i) * PAGE_4K
+            );
+        }
+
+        // 4. Overlap guard: populate one 4 KiB entry at offset 0 of next 128 KiB slot; VRAM big write must stop.
+        let ov_va = sys_va + sys_len;
+        let raw_4k = mmu_v2::make_pte_4k_kind(0x0200_0000, true, Protection::ReadWrite, true, 0);
+        assert!(tree.write_pte_v1(ov_va, raw_4k));
+        assert_eq!(
+            tree.write_pte_v1_big_run(ov_va, 2, |w| mmu_v2::make_pte_4k_kind(
+                0x0200_0000 + w * PAGE_128K,
+                true,
+                Protection::ReadWrite,
+                true,
+                0,
+            )),
+            0,
+            "big write must refuse to overlap an active 4 KiB slot"
+        );
+
+        // 5. Batched PDE unmap zeroes all 4 big PTEs (VRAM) AND all small 4 KiB PTEs (Peer BAR1, Sysmem, overlap).
+        assert!(tree.unmap_range(vram_va, 9 * PAGE_128K));
+        for i in 0..4u32 {
+            let pte = unsafe { ptr::read_volatile(bpage.cpu.cast::<u64>().add(i as usize)) };
+            assert_eq!(pte, 0, "big PTE {i} must be zero after batched unmap");
+        }
+        for i in 0..128u32 {
+            let pte =
+                unsafe { ptr::read_volatile(spage.cpu.cast::<u64>().add((peer_ip + i) as usize)) };
+            assert_eq!(pte, 0, "peer/sysmem 4 KiB PTE {i} must be zero after batched unmap");
+        }
+        let ov_ip = v1_indices(ov_va, true).1;
+        let pte_4k = unsafe { ptr::read_volatile(spage.cpu.cast::<u64>().add(ov_ip as usize)) };
+        assert_eq!(pte_4k, 0, "overlap 4 KiB PTE must be zero after batched unmap");
+
+        let mut pools = SemaphorePoolTable::new();
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 }

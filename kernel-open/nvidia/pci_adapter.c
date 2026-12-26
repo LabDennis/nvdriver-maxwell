@@ -264,6 +264,9 @@ struct nv_rs_pci {
     bool relaxed_ordering_was_enabled;
     bool relaxed_ordering_active;
     struct nv_rs_ro_pending *ro_pending_slot;
+    int saved_mrrs;
+    u16 saved_aspm_bits;
+    bool aspm_suppressed;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct list_head live_node;
     struct list_head pm_holds;
@@ -611,6 +614,85 @@ bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *p) { (void)p; return fa
 void nv_rs_pci_ro_exit(void) {}
 #endif
 
+static unsigned int pcie_mrrs = 4096;
+static bool pcie_disable_aspm_p0 = true;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+module_param(pcie_mrrs, uint, 0644);
+MODULE_PARM_DESC(pcie_mrrs, "PCIe MaxReadReqSize target in bytes (0=untouched, or 128/256/512/1024/2048/4096; default 4096)");
+module_param(pcie_disable_aspm_p0, bool, 0644);
+MODULE_PARM_DESC(pcie_disable_aspm_p0, "Suppress endpoint ASPM L0s/L1 while in active P0 and restore in P8/release (default 1)");
+#endif
+
+u32 nv_rs_pcie_mrrs(void) { return READ_ONCE(pcie_mrrs); }
+bool nv_rs_pcie_disable_aspm_p0(void) { return READ_ONCE(pcie_disable_aspm_p0); }
+
+static bool nv_rs_valid_mrrs(u32 req)
+{
+    return req == 128u || req == 256u || req == 512u ||
+           req == 1024u || req == 2048u || req == 4096u;
+}
+
+static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
+{
+    struct pci_dev *pdev = p->pdev;
+    u32 req = nv_rs_pcie_mrrs();
+    int cur;
+    int rc;
+
+    if (!nv_rs_valid_mrrs(req) || !pci_is_pcie(pdev) || pci_dev_is_disconnected(pdev))
+        return;
+    cur = pcie_get_readrq(pdev);
+    if (cur <= 0 || (u32)cur == req)
+        return;
+    rc = pcie_set_readrq(pdev, (int)req);
+    if (rc == 0 && pcie_get_readrq(pdev) == (int)req) {
+        p->saved_mrrs = cur;
+        dev_info(&pdev->dev, "nvidia_rs: raised PCIe MaxReadReqSize %d -> %u bytes\n",
+                 cur, req);
+    } else {
+        (void)pcie_set_readrq(pdev, cur);
+        dev_warn(&pdev->dev, "nvidia_rs: failed to set PCIe MaxReadReqSize %d -> %u (rc=%d)\n",
+                 cur, req, rc);
+    }
+}
+
+static void nv_rs_pci_restore_mrrs(struct nv_rs_pci *p)
+{
+    if (p->saved_mrrs > 0 && !pci_dev_is_disconnected(p->pdev)) {
+        (void)pcie_set_readrq(p->pdev, p->saved_mrrs);
+    }
+    p->saved_mrrs = 0;
+}
+
+void nv_rs_pci_aspm_set_active(struct nv_rs_pci *p, bool active)
+{
+    struct pci_dev *pdev;
+    u16 lnkctl = 0;
+
+    if (!p || !p->pdev || !pci_is_pcie(p->pdev) || pci_dev_is_disconnected(p->pdev))
+        return;
+    pdev = p->pdev;
+    if (active) {
+        if (!nv_rs_pcie_disable_aspm_p0() || p->aspm_suppressed)
+            return;
+        if (pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &lnkctl) != 0)
+            return;
+        if ((lnkctl & PCI_EXP_LNKCTL_ASPMC) == 0)
+            return;
+        if (pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC) == 0) {
+            p->saved_aspm_bits = lnkctl & PCI_EXP_LNKCTL_ASPMC;
+            p->aspm_suppressed = true;
+        }
+    } else {
+        if (!p->aspm_suppressed)
+            return;
+        if (p->saved_aspm_bits != 0)
+            (void)pcie_capability_set_word(pdev, PCI_EXP_LNKCTL, p->saved_aspm_bits);
+        p->saved_aspm_bits = 0;
+        p->aspm_suppressed = false;
+    }
+}
+
 /* Track the old lease until its BAR0 claim is released. */
 static DEFINE_MUTEX(retained_lock);
 static struct nv_rs_pci *retained_pci;
@@ -670,6 +752,8 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
+    nv_rs_pci_aspm_set_active(p, false);
+    nv_rs_pci_restore_mrrs(p);
     nv_rs_pci_restore_relaxed_ordering(p);
     pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
@@ -1558,6 +1642,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
+    nv_rs_pci_configure_mrrs(p);
     mutex_init(&p->access);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);

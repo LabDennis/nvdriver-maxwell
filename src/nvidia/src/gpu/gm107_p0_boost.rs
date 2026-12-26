@@ -1106,9 +1106,91 @@ pub struct Gm107VfCurve {
     pub warm: Gm107VfPoint,
     pub hot: Gm107VfPoint,
     pub dram_n2: u8,
+    pub xbar_n: u32,
+    pub sys_n: u32,
     pub gddr5_profile: u8,
     pub idle_duty: u32,
     pub idle_135mhz: bool,
+}
+
+/// Hysteresis-guarded software power limit controller for GM107 K2200 cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gm107PowerGuard {
+    limit_mw: u32,
+    drop_steps: u32,
+    headroom_ticks: u32,
+}
+
+impl Gm107PowerGuard {
+    pub const fn new(limit_mw: u32) -> Self {
+        Self {
+            limit_mw,
+            drop_steps: 0,
+            headroom_ticks: 0,
+        }
+    }
+
+    pub const fn limit_mw(&self) -> u32 {
+        self.limit_mw
+    }
+
+    pub const fn is_throttled(&self) -> bool {
+        self.drop_steps > 0
+    }
+
+    pub fn set_limit_mw(&mut self, limit_mw: u32) {
+        if self.limit_mw != limit_mw {
+            self.limit_mw = limit_mw;
+            if limit_mw == 0 {
+                self.drop_steps = 0;
+                self.headroom_ticks = 0;
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.drop_steps = 0;
+        self.headroom_ticks = 0;
+    }
+
+    pub fn update(&mut self, power_mw: u32) {
+        if self.limit_mw == 0 {
+            self.drop_steps = 0;
+            self.headroom_ticks = 0;
+            return;
+        }
+        if power_mw > self.limit_mw {
+            self.drop_steps = (self.drop_steps + 1).min(12);
+            self.headroom_ticks = 0;
+        } else if power_mw.saturating_add(2500) <= self.limit_mw && self.drop_steps > 0 {
+            self.headroom_ticks = self.headroom_ticks.saturating_add(1);
+            if self.headroom_ticks >= 3 {
+                self.drop_steps -= 1;
+                self.headroom_ticks = 0;
+            }
+        } else {
+            self.headroom_ticks = 0;
+        }
+    }
+
+    pub fn apply(&self, base: Gm107VfPoint) -> Gm107VfPoint {
+        if self.drop_steps == 0 {
+            return base;
+        }
+        let gpc_n = base
+            .gpc_n
+            .saturating_sub(self.drop_steps)
+            .max(40.min(base.gpc_n));
+        let pwm_duty = base
+            .pwm_duty
+            .saturating_sub(self.drop_steps.saturating_mul(2))
+            .max(0x44.min(base.pwm_duty));
+        Gm107VfPoint {
+            gpc_n,
+            gpc_sdm: 0,
+            pwm_duty,
+        }
+    }
 }
 
 impl Gm107VfCurve {
@@ -1129,16 +1211,29 @@ pub const fn select_k2200_vf_curve(
     pcie_link_width: u8,
     pcie_link_gen: u8,
 ) -> Gm107VfCurve {
-    // Only apply Mild timing tightening on fully verified ramcfg=4 cards; keep Samsung
-    // ramcfg=6 (already tighter factory t0=22) and ramcfg=7 (loose t0=31) on Stock timings.
-    let gddr5_profile = if ramcfg == 4 { 1 } else { 0 };
+    // Hardware-verified per-ramcfg GDDR5 timing profile (4x K2200 live sweep):
+    // - ramcfg=4: Mild (1) clean; Tight (2) / Aggressive (3) produce bit flips.
+    // - ramcfg=6 (Samsung): Stock (0) optimal (Tight/Aggr add zero D2D gain).
+    // - ramcfg=7: Tight (2) verified mm=0 with +1.1% VRAM D2D uplift (Aggr 3 also mm=0).
+    let gddr5_profile = match ramcfg {
+        4 => 1,
+        7 => 2,
+        _ => 0,
+    };
+    let dram_n2 = match ramcfg {
+        4 => 32,
+        6 => 26,
+        _ => 29,
+    };
     if pcie_link_width <= 4 || pcie_link_gen <= 2 {
         // Low-power / narrow PCH slot (e.g. 04:00.0 SLOT5 Gen2x4, 25 W spec).
+        // Live-verified peak: n=52 @ 0x50 (1100 mV, 1200+ GFLOPS concurrent, 30C) with
+        // stock XBAR/SYS fabric (80/80) — higher XBAR/SYS (92/88) flips single bits at 1100 mV.
         Gm107VfCurve {
             full: Gm107VfPoint {
-                gpc_n: 50,
+                gpc_n: 52,
                 gpc_sdm: 0,
-                pwm_duty: 0x52,
+                pwm_duty: 0x50,
             },
             warm: Gm107VfPoint {
                 gpc_n: 48,
@@ -1150,13 +1245,16 @@ pub const fn select_k2200_vf_curve(
                 gpc_sdm: 0,
                 pwm_duty: 0x42,
             },
-            dram_n2: 26,
+            dram_n2,
+            xbar_n: 80,
+            sys_n: 80,
             gddr5_profile,
             idle_duty: K2200_MIN_IDLE_DUTY,
             idle_135mhz: true,
         }
-    } else if entry_duty <= 0x37 {
+    } else if entry_duty <= 0x36 {
         // Golden-sample high-ASIC full slot (e.g. 65:00.0 entry_duty=0x36, SLOT2 75 W).
+        // Threshold <= 0x36 avoids promoting warm-booted standard cards (e.g. 17:00.0 at 42C).
         Gm107VfCurve {
             full: Gm107VfPoint {
                 gpc_n: 54,
@@ -1173,7 +1271,9 @@ pub const fn select_k2200_vf_curve(
                 gpc_sdm: 0,
                 pwm_duty: 0x44,
             },
-            dram_n2: if ramcfg == 4 { 31 } else { 29 },
+            dram_n2,
+            xbar_n: 96,
+            sys_n: 92,
             gddr5_profile,
             idle_duty: K2200_MIN_IDLE_DUTY,
             idle_135mhz: true,
@@ -1196,7 +1296,9 @@ pub const fn select_k2200_vf_curve(
                 gpc_sdm: 0,
                 pwm_duty: 0x48,
             },
-            dram_n2: if ramcfg == 4 { 31 } else { 29 },
+            dram_n2,
+            xbar_n: 96,
+            sys_n: 92,
             gddr5_profile,
             idle_duty: K2200_MIN_IDLE_DUTY,
             idle_135mhz: true,
@@ -1212,7 +1314,7 @@ pub fn slide_gm107_k2200_vf_point(
     point: Gm107VfPoint,
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), ClockError> {
-    if !(22..=56).contains(&point.gpc_n)
+    if !(22..=60).contains(&point.gpc_n)
         || !(K2200_MIN_ENTRY_DUTY..=K2200_MAX_DUTY).contains(&point.pwm_duty)
     {
         return Err(ClockError::UnsupportedBoard);
@@ -1246,7 +1348,7 @@ pub fn boost_gm107_k2200(
 ) -> Result<SavedK2200Clock, K2200BoostError> {
     if device_id != K2200_PCI_DEVICE
         || subsystem_id != K2200_SUBSYSTEM_ID
-        || !(36..=56).contains(&target.gpc_n)
+        || !(36..=60).contains(&target.gpc_n)
         || !(K2200_MIN_ENTRY_DUTY..=K2200_MAX_DUTY).contains(&target.pwm_duty)
     {
         return Err(K2200BoostError::Preflight(ClockError::UnsupportedBoard));
@@ -1385,7 +1487,7 @@ pub fn slide_gm107_k2200_gpc(
     gpc_sdm: u8,
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), ClockError> {
-    if !(22..=56).contains(&gpc_n) {
+    if !(22..=60).contains(&gpc_n) {
         return Err(ClockError::UnsupportedBoard);
     }
     let mux = read(io, MUX)?;

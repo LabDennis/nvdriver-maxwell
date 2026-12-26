@@ -31,6 +31,8 @@ typedef uint64_t resource_size_t;
 #define PCI_EXP_DEVCTL_RELAX_EN 0x0010
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x20
+#define PCI_EXP_LNKCTL 0x10
+#define PCI_EXP_LNKCTL_ASPMC 0x0003
 #define PCI_DEV_FLAGS_NO_RELAXED_ORDERING (1u << 11)
 #define U16_MAX UINT16_MAX
 #define PCI_BASE_CLASS_DISPLAY 3
@@ -373,8 +375,14 @@ static int pci_wait_for_pending_transaction(struct pci_dev *p)
     return !p->pending_timeout;
 }
 static void udelay(unsigned long us) { (void)us; }
+static int pcie_get_readrq(struct pci_dev *p) { (void)p; return 4096; }
+static int pcie_set_readrq(struct pci_dev *p, int rq) { (void)p; (void)rq; return 0; }
 static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 {
+    if (where == PCI_EXP_LNKCTL) {
+        *value = 0;
+        return 0;
+    }
 #ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
     if (where == PCI_EXP_DEVCTL) {
         p->devctl_reads++;
@@ -391,6 +399,8 @@ static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 #ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
 static int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
 {
+    if (where == PCI_EXP_LNKCTL)
+        return 0;
     assert(where == PCI_EXP_DEVCTL);
     p->devctl_sets++;
     if (p->devctl_write_error)
@@ -401,6 +411,8 @@ static int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
 }
 static int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
 {
+    if (where == PCI_EXP_LNKCTL)
+        return 0;
     assert(where == PCI_EXP_DEVCTL);
     p->devctl_clears++;
     if (p->devctl_write_error)
@@ -408,6 +420,11 @@ static int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
     p->device_control &= (u16)~clear;
     return 0;
 }
+#else
+static int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
+{ (void)p; (void)where; (void)set; return 0; }
+static int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
+{ (void)p; (void)where; (void)clear; return 0; }
 #endif
 #ifdef NV_RS_PCI_MOCK_FALCON
 static u32 nv_rs_fixture_mmio_read(const u32 *address);

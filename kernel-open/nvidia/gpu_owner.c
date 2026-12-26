@@ -628,31 +628,31 @@ module_param(force_pcie_gen, uint, 0644);
 MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static unsigned int gm107_gpc_n = 0;
-module_param(gm107_gpc_n, uint, 0444);
-MODULE_PARM_DESC(gm107_gpc_n, "Opt-in GM107 (Quadro K2200) GPCPLL N multiplier override (0=disabled, 36..56)");
+module_param(gm107_gpc_n, uint, 0644);
+MODULE_PARM_DESC(gm107_gpc_n, "Opt-in GM107 (Quadro K2200) GPCPLL N multiplier override (0=disabled, 36..60)");
 u32 nv_rs_gm107_gpc_n(void) { return READ_ONCE(gm107_gpc_n); }
 static int gm107_gpc_sdm = 0;
-module_param(gm107_gpc_sdm, int, 0444);
+module_param(gm107_gpc_sdm, int, 0644);
 MODULE_PARM_DESC(gm107_gpc_sdm, "Opt-in GM107 (Quadro K2200) GPCPLL signed SDM_DIN byte (-16..16, ~1.58 MHz/step)");
 s32 nv_rs_gm107_gpc_sdm(void) { return READ_ONCE(gm107_gpc_sdm); }
 static unsigned int gm107_xbar_n = 0;
-module_param(gm107_xbar_n, uint, 0444);
+module_param(gm107_xbar_n, uint, 0644);
 MODULE_PARM_DESC(gm107_xbar_n, "Opt-in GM107 (Quadro K2200) XBAR (HUBK07) PLL N multiplier override (0=stock 74, 60..100)");
 u32 nv_rs_gm107_xbar_n(void) { return READ_ONCE(gm107_xbar_n); }
 static unsigned int gm107_sys_n = 0;
-module_param(gm107_sys_n, uint, 0444);
+module_param(gm107_sys_n, uint, 0644);
 MODULE_PARM_DESC(gm107_sys_n, "Opt-in GM107 (Quadro K2200) SYS (HUBK06) PLL N multiplier override (0=stock 72, 60..100)");
 u32 nv_rs_gm107_sys_n(void) { return READ_ONCE(gm107_sys_n); }
 static unsigned int gm107_vid_duty = 0;
-module_param(gm107_vid_duty, uint, 0444);
+module_param(gm107_vid_duty, uint, 0644);
 MODULE_PARM_DESC(gm107_vid_duty, "Opt-in GM107 (Quadro K2200) THERM_VID1_PWM duty override (0=default 0x55, 0x38..0x60)");
 u32 nv_rs_gm107_vid_duty(void) { return READ_ONCE(gm107_vid_duty); }
 static unsigned int gm107_dram_n2 = 0;
-module_param(gm107_dram_n2, uint, 0444);
+module_param(gm107_dram_n2, uint, 0644);
 MODULE_PARM_DESC(gm107_dram_n2, "Opt-in GM107 (Quadro K2200) DRAMPLL N2 multiplier (0=disabled, 24..35 => 2505..3654 MHz)");
 u32 nv_rs_gm107_dram_n2(void) { return READ_ONCE(gm107_dram_n2); }
 static unsigned int gm107_ref_n1 = 0;
-module_param(gm107_ref_n1, uint, 0444);
+module_param(gm107_ref_n1, uint, 0644);
 MODULE_PARM_DESC(gm107_ref_n1, "Opt-in GM107 (Quadro K2200) REFMPLL N1 multiplier (0=default 57, 54..58)");
 u32 nv_rs_gm107_ref_n1(void) { return READ_ONCE(gm107_ref_n1); }
 static bool gm107_boost = true;
@@ -911,6 +911,27 @@ MODULE_PARM_DESC(gm107_vid_duty_map, "Optional per-PCI-BDF GM107 (Quadro K2200) 
 size_t nv_rs_gm107_vid_duty_map_copy(u8 *out, size_t cap)
 {
     return nv_rs_copy_param_map(gm107_vid_duty_map, sizeof(gm107_vid_duty_map), out, cap);
+}
+static char gm107_xbar_n_map[256] = "";
+module_param_string(gm107_xbar_n_map, gm107_xbar_n_map, sizeof(gm107_xbar_n_map), 0644);
+MODULE_PARM_DESC(gm107_xbar_n_map, "Optional per-PCI-BDF GM107 (Quadro K2200) XBAR PLL N overrides, e.g. '0000:04:00.0=88,0000:17:00.0=96' (0=fallback to global/VF)");
+size_t nv_rs_gm107_xbar_n_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_map(gm107_xbar_n_map, sizeof(gm107_xbar_n_map), out, cap);
+}
+static char gm107_sys_n_map[256] = "";
+module_param_string(gm107_sys_n_map, gm107_sys_n_map, sizeof(gm107_sys_n_map), 0644);
+MODULE_PARM_DESC(gm107_sys_n_map, "Optional per-PCI-BDF GM107 (Quadro K2200) SYS PLL N overrides, e.g. '0000:04:00.0=84,0000:17:00.0=92' (0=fallback to global/VF)");
+size_t nv_rs_gm107_sys_n_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_map(gm107_sys_n_map, sizeof(gm107_sys_n_map), out, cap);
+}
+static char gm107_power_limit_mw_map[256] = "";
+module_param_string(gm107_power_limit_mw_map, gm107_power_limit_mw_map, sizeof(gm107_power_limit_mw_map), 0644);
+MODULE_PARM_DESC(gm107_power_limit_mw_map, "Optional per-PCI-BDF GM107 (Quadro K2200) software power-guard limits in mW, e.g. '0000:04:00.0=24000,0000:b3:00.0=48000' (0=disabled)");
+size_t nv_rs_gm107_power_limit_mw_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_map(gm107_power_limit_mw_map, sizeof(gm107_power_limit_mw_map), out, cap);
 }
 static char gm107_gddr5_profile_map[256] = "";
 module_param_string(gm107_gddr5_profile_map, gm107_gddr5_profile_map, sizeof(gm107_gddr5_profile_map), 0644);

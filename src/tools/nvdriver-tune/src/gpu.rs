@@ -69,7 +69,7 @@ impl GpuFamily {
             Self::Gv100 => &[82, 78, 74, 70, 67, 65],
             Self::Gp100 => &[66, 62, 58, 55, 53],
             Self::Ga100 => &[80, 76, 72, 70, 67, 64],
-            Self::Gm107 => &[31, 29, 26, 24],
+            Self::Gm107 => &[33, 32, 31, 29, 26, 24],
             Self::Other => &[],
         }
     }
@@ -114,7 +114,7 @@ impl GpuFamily {
         match self {
             Self::Gv100 if pmu_volt_enabled => &[190, 184, 180, 172],
             Self::Gv100 => &[172],
-            Self::Gm107 => &[54, 52, 50, 48, 44],
+            Self::Gm107 => &[58, 56, 54, 52, 50, 48, 44],
             _ => &[],
         }
     }
@@ -470,9 +470,12 @@ mod tests {
         assert_eq!(GpuFamily::Gm107.as_str(), "gm107");
         assert_eq!(GpuFamily::try_parse("gm107"), Some(GpuFamily::Gm107));
         assert_eq!(GpuFamily::Gm107.stock_hbm_ndiv(), 24);
-        assert_eq!(GpuFamily::Gm107.hbm_ladder(), &[31, 29, 26, 24]);
+        assert_eq!(GpuFamily::Gm107.hbm_ladder(), &[33, 32, 31, 29, 26, 24]);
         assert_eq!(GpuFamily::Gm107.safe_gpc_ndiv(), 44);
-        assert_eq!(GpuFamily::Gm107.gpc_ladder(false), &[54, 52, 50, 48, 44]);
+        assert_eq!(
+            GpuFamily::Gm107.gpc_ladder(false),
+            &[58, 56, 54, 52, 50, 48, 44]
+        );
         assert_eq!(GpuFamily::Gm107.hbm_map_param(), Some("gm107_dram_n2_map"));
         assert_eq!(GpuFamily::Gm107.gpc_map_param(), Some("gm107_gpc_n_map"));
         assert_eq!(GpuFamily::Ga100.stock_hbm_ndiv(), 64);

@@ -324,6 +324,10 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
 int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev_ptr, u32 bytes, u64 *dma_out, void **cpu_out);
 void nv_rs_uvm_free_pt_bytes_for_dev(void *dev_ptr, u32 bytes, void *cpu_ptr, u64 dma_addr);
 void nv_rs_uvm_write64_sized(void *cpu_ptr, u32 bytes, u32 offset, u64 val);
+void nv_rs_uvm_write64_batch_sized(void *cpu_ptr, u32 bytes, u32 first_offset,
+                                   const u64 *vals, u32 count);
+void nv_rs_uvm_zero64_batch_sized(void *cpu_ptr, u32 bytes, u32 first_offset,
+                                  u32 count);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u32 entries, u64 *dma_out,
@@ -663,6 +667,43 @@ void nv_rs_uvm_write64_sized(void *cpu_ptr, u32 bytes, u32 offset, u64 val)
         smp_wmb();
         WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
     }
+}
+
+static void nv_rs_uvm_store64_batch_sized(void *cpu_ptr, u32 bytes,
+                                          u32 first_offset, const u64 *vals,
+                                          u32 count)
+{
+    u64 *dst;
+    u32 i;
+
+    if (!cpu_ptr || count == 0 || (first_offset & 7u) != 0 ||
+        first_offset > bytes ||
+        (u64)count * sizeof(u64) > (u64)(bytes - first_offset))
+        return;
+    dst = (u64 *)((u8 *)cpu_ptr + first_offset);
+    smp_wmb();
+    if (vals) {
+        for (i = 0; i < count; i++)
+            WRITE_ONCE(dst[i], vals[i]);
+    } else {
+        for (i = 0; i < count; i++)
+            WRITE_ONCE(dst[i], 0);
+    }
+    smp_wmb();
+}
+
+void nv_rs_uvm_write64_batch_sized(void *cpu_ptr, u32 bytes, u32 first_offset,
+                                   const u64 *vals, u32 count)
+{
+    if (!vals)
+        return;
+    nv_rs_uvm_store64_batch_sized(cpu_ptr, bytes, first_offset, vals, count);
+}
+
+void nv_rs_uvm_zero64_batch_sized(void *cpu_ptr, u32 bytes, u32 first_offset,
+                                  u32 count)
+{
+    nv_rs_uvm_store64_batch_sized(cpu_ptr, bytes, first_offset, NULL, count);
 }
 
 void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,

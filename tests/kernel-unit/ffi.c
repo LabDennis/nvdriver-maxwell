@@ -206,6 +206,55 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent
 {
     nv_rs_uvm_store64_batch_for_dev(dev, cpu, dma, coherent, first_offset, NULL, count);
 }
+void nv_rs_uvm_write64_batch_sized(void *cpu, u32 bytes, u32 first_offset,
+                                   const u64 *vals, u32 count)
+{
+    u64 *dst;
+    u32 i;
+    if (!cpu || !vals || count == 0 || (first_offset & 7u) != 0 ||
+        first_offset > bytes || (u64)count * 8ull > (u64)(bytes - first_offset))
+        abort();
+    dst = (u64 *)((unsigned char *)cpu + first_offset);
+    for (i = 0; i < count; i++)
+        dst[i] = vals[i];
+}
+void nv_rs_uvm_zero64_batch_sized(void *cpu, u32 bytes, u32 first_offset, u32 count)
+{
+    u64 *dst;
+    u32 i;
+    if (!cpu || count == 0 || (first_offset & 7u) != 0 ||
+        first_offset > bytes || (u64)count * 8ull > (u64)(bytes - first_offset))
+        abort();
+    dst = (u64 *)((unsigned char *)cpu + first_offset);
+    for (i = 0; i < count; i++)
+        dst[i] = 0;
+}
+void nv_rs_uvm_write64_sized(void *cpu, u32 bytes, u32 offset, u64 val)
+{
+    if (!cpu || bytes < sizeof(u64) || offset > bytes - sizeof(u64) || (offset & 7u) != 0)
+        abort();
+    *(u64 *)((unsigned char *)cpu + offset) = val;
+}
+int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev, u32 bytes, u64 *dma_out, void **cpu_out)
+{
+    void *p;
+    (void)dev;
+    if (bytes == 0)
+        return -22;
+    p = calloc(1, bytes);
+    if (!p)
+        return -12;
+    *cpu_out = p;
+    *dma_out = (u64)(uintptr_t)p;
+    return 0;
+}
+void nv_rs_uvm_free_pt_bytes_for_dev(void *dev, u32 bytes, void *cpu, u64 dma)
+{
+    (void)dev;
+    (void)bytes;
+    (void)dma;
+    free(cpu);
+}
 void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coherent)
 {
     (void)dev;
@@ -1537,6 +1586,33 @@ u32 nv_rs_gm107_elcg(void) { return 0; }
 bool nv_rs_gm107_fan_auto(void) { return false; }
 u32 nv_rs_gm107_cg(void) { return 0; }
 u32 nv_rs_gm107_gddr5_profile(void) { return 0; }
+u32 nv_rs_gm107_gpc_n(void) { return 0; }
+int32_t nv_rs_gm107_gpc_sdm(void) { return 0; }
+u32 nv_rs_gm107_xbar_n(void) { return 0; }
+u32 nv_rs_gm107_sys_n(void) { return 0; }
+int nv_rs_irq_prepare(void *, void *, void *) { return -95; }
+u32 nv_rs_gm107_vid_duty(void) { return 0; }
+u32 nv_rs_gm107_dram_n2(void) { return 0; }
+u32 nv_rs_gm107_ref_n1(void) { return 0; }
+bool nv_rs_gm107_boost(void) { return false; }
+bool nv_rs_gm107_vf_curve(void) { return false; }
+u32 nv_rs_gm107_idle_duty(void) { return 0; }
+bool nv_rs_gm107_idle_135mhz(void) { return false; }
+bool nv_rs_idle_pstate(void) { return false; }
+u32 nv_rs_idle_pstate_delay_s(void) { return 3; }
+bool nv_rs_idle_pcie_gen(void) { return false; }
+u32 nv_rs_runtime_active_clients(void *) { return 0; }
+void nv_rs_runtime_set_low_power(void *, bool) {}
+void nv_rs_runtime_wake_complete(void *) {}
+void nv_rs_rmapi_update_power_telemetry(u32, uint8_t, u64, u64, u32) {}
+size_t nv_rs_gm107_gpc_n_map_copy(uint8_t *, size_t) { return 0; }
+size_t nv_rs_gm107_dram_n2_map_copy(uint8_t *, size_t) { return 0; }
+size_t nv_rs_gm107_vid_duty_map_copy(uint8_t *, size_t) { return 0; }
+size_t nv_rs_gm107_gddr5_profile_map_copy(uint8_t *, size_t) { return 0; }
+size_t nv_rs_gm107_xbar_n_map_copy(uint8_t *, size_t) { return 0; }
+size_t nv_rs_gm107_sys_n_map_copy(uint8_t *, size_t) { return 0; }
+size_t nv_rs_gm107_power_limit_mw_map_copy(uint8_t *, size_t) { return 0; }
+void nv_rs_pci_aspm_set_active(void *, bool) {}
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}

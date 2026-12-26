@@ -1418,9 +1418,9 @@ fn select_k2200_vf_curve_matches_all_four_dell_cards() {
     assert_eq!(
         c04.full,
         Gm107VfPoint {
-            gpc_n: 50,
+            gpc_n: 52,
             gpc_sdm: 0,
-            pwm_duty: 0x52
+            pwm_duty: 0x50
         }
     );
     assert_eq!(c04.dram_n2, 26);
@@ -1430,7 +1430,7 @@ fn select_k2200_vf_curve_matches_all_four_dell_cards() {
         (K2200_MIN_IDLE_DUTY, true)
     );
 
-    // 17:00.0: CPU Gen3x16, strap=4, entry_duty=0x39
+    // 17:00.0: CPU Gen3x16, strap=4, entry_duty=0x39 (and warm boot 0x37 stays standard)
     let c17 = select_k2200_vf_curve(0x39, 4, 16, 3);
     assert_eq!(
         c17.full,
@@ -1440,8 +1440,9 @@ fn select_k2200_vf_curve_matches_all_four_dell_cards() {
             pwm_duty: 0x60
         }
     );
-    assert_eq!(c17.dram_n2, 31);
+    assert_eq!(c17.dram_n2, 32);
     assert_eq!(c17.gddr5_profile, 1);
+    assert_eq!(select_k2200_vf_curve(0x37, 4, 16, 3).full.gpc_n, 52);
 
     // 65:00.0: CPU Gen3x16, strap=7, entry_duty=0x36 (Golden Sample)
     let c65 = select_k2200_vf_curve(0x36, 7, 16, 3);
@@ -1454,7 +1455,7 @@ fn select_k2200_vf_curve_matches_all_four_dell_cards() {
         }
     );
     assert_eq!(c65.dram_n2, 29);
-    assert_eq!(c65.gddr5_profile, 0);
+    assert_eq!(c65.gddr5_profile, 2);
 
     // b3:00.0: CPU Gen3x8, strap=4, entry_duty=0x39
     let cb3 = select_k2200_vf_curve(0x39, 4, 8, 3);
@@ -1466,7 +1467,7 @@ fn select_k2200_vf_curve_matches_all_four_dell_cards() {
             pwm_duty: 0x60
         }
     );
-    assert_eq!(cb3.dram_n2, 31);
+    assert_eq!(cb3.dram_n2, 32);
     assert_eq!(cb3.gddr5_profile, 1);
     assert_eq!(cb3.point_for_tier(Gm107ThermalTier::Warm).gpc_n, 50);
     assert_eq!(cb3.point_for_tier(Gm107ThermalTier::Hot).gpc_n, 44);
@@ -1547,4 +1548,70 @@ fn slide_vf_point_orders_voltage_and_clock_safely() {
         }
     );
     assert_eq!(io.regs[&PWM_DUTY], 0x48);
+}
+
+#[test]
+fn k2200_vf_curve_sets_xbar_sys_and_power_guard_steps_safely() {
+    let pch = select_k2200_vf_curve(0x38, 6, 4, 2);
+    assert_eq!((pch.xbar_n, pch.sys_n), (80, 80));
+    let golden = select_k2200_vf_curve(0x36, 7, 16, 3);
+    assert_eq!((golden.xbar_n, golden.sys_n), (96, 92));
+    let std_card = select_k2200_vf_curve(0x39, 4, 16, 3);
+    assert_eq!((std_card.xbar_n, std_card.sys_n), (96, 92));
+
+    let base = Gm107VfPoint {
+        gpc_n: 58,
+        gpc_sdm: 2,
+        pwm_duty: 0x60,
+    };
+    let mut pg = Gm107PowerGuard::new(45_000);
+    assert_eq!(pg.apply(base), base);
+    assert!(!pg.is_throttled());
+
+    pg.update(48_000);
+    assert!(pg.is_throttled());
+    assert_eq!(
+        pg.apply(base),
+        Gm107VfPoint {
+            gpc_n: 57,
+            gpc_sdm: 0,
+            pwm_duty: 0x5e,
+        }
+    );
+
+    // Three ticks with >= 2.5 W headroom recover one step.
+    pg.update(42_500);
+    assert!(pg.is_throttled());
+    pg.update(42_500);
+    assert!(pg.is_throttled());
+    pg.update(42_500);
+    assert!(!pg.is_throttled());
+    assert_eq!(pg.apply(base), base);
+
+    // Verify gpc_n=60 is accepted by boost_gm107_k2200 validation and 61 is rejected.
+    let mut io = Io::default();
+    io.regs.insert(PWM_DUTY, 0x3a);
+    io.regs.insert(0x137044, 0x0001_2c13);
+    io.regs.insert(GPC_SDM, 0x0200_1234);
+    let over = Gm107BoardTarget {
+        gpc_n: 61,
+        ..Gm107BoardTarget::K2200_STOCK_P0
+    };
+    assert_eq!(
+        boost_gm107_k2200(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, over, |_| {}),
+        Err(K2200BoostError::Preflight(ClockError::UnsupportedBoard))
+    );
+    let max_ok = Gm107BoardTarget {
+        gpc_n: 60,
+        pwm_duty: K2200_MAX_DUTY,
+        ..Gm107BoardTarget::K2200_STOCK_P0
+    };
+    assert!(boost_gm107_k2200(
+        &mut io,
+        K2200_PCI_DEVICE,
+        K2200_SUBSYSTEM_ID,
+        max_ok,
+        |_| {}
+    )
+    .is_ok());
 }

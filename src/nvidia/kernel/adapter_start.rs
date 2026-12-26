@@ -4345,11 +4345,32 @@ fn gm107_die_matches(stored: &Gm107DieIdentity, current: &Gm107DieIdentity) -> b
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn gm107_die_may_match_ambiguous(stored: &Gm107DieIdentity, current: &Gm107DieIdentity) -> bool {
+    if stored.boot0 != current.boot0
+        || stored.pci_device != current.pci_device
+        || stored.subsys != current.subsys
+    {
+        return false;
+    }
+    if stored.dsn != 0 && current.dsn != 0 && stored.dsn != current.dsn {
+        return false;
+    }
+    if !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &[0u8; 16])
+        && !nv_rs_core::le::idx::eq(&current.silicon_uuid, &[0u8; 16])
+        && !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &current.silicon_uuid)
+    {
+        return false;
+    }
+    !gm107_die_matches(stored, current)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[derive(Clone, Copy)]
 struct Gm107FanRecoverySlot {
     occupied: bool,
     pending: bool,
     in_recovery: bool,
+    module_pinned: bool,
     ident: Gm107DieIdentity,
     saved: Option<nv_rs_core::gpu::gm107_fan::SavedK2200Fan>,
 }
@@ -4359,6 +4380,7 @@ const EMPTY_GM107_FAN_SLOT: Gm107FanRecoverySlot = Gm107FanRecoverySlot {
     occupied: false,
     pending: false,
     in_recovery: false,
+    module_pinned: false,
     ident: EMPTY_GM107_DIE_IDENTITY,
     saved: None,
 };
@@ -4418,12 +4440,66 @@ fn gm107_fan_module_put() {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn gm107_fan_release_reserved(slot_idx: usize) {
-    {
+    let was_pinned = {
+        let _lock = Gm107FanLockGuard::lock();
+        let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
+        let pinned = slots[slot_idx].module_pinned;
+        slots[slot_idx] = EMPTY_GM107_FAN_SLOT;
+        pinned
+    };
+    if was_pinned {
+        gm107_fan_module_put();
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_fan_retain_pending(
+    slot_idx: usize,
+    saved: &nv_rs_core::gpu::gm107_fan::SavedK2200Fan,
+) {
+    use core::sync::atomic::Ordering;
+    if gm107_fan_module_get() {
+        {
+            let _lock = Gm107FanLockGuard::lock();
+            let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
+            slots[slot_idx].pending = true;
+            slots[slot_idx].module_pinned = true;
+            slots[slot_idx].saved = Some(*saved);
+        }
+        GM107_FAN_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+    } else {
+        // Module is already exiting (MODULE_STATE_GOING); release slot instead of leaking it.
         let _lock = Gm107FanLockGuard::lock();
         let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
         slots[slot_idx] = EMPTY_GM107_FAN_SLOT;
     }
-    gm107_fan_module_put();
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_fan_has_pending_candidate(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+) -> bool {
+    use core::sync::atomic::Ordering;
+    if GM107_FAN_PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Ok(boot) = lease.boot() else {
+        return true;
+    };
+    let dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let _lock = Gm107FanLockGuard::lock();
+    let slots = unsafe { &*GM107_FAN_RECOVERY.0.get() };
+    slots.iter().any(|slot| {
+        slot.occupied
+            && slot.pending
+            && slot.ident.boot0 == boot.boot0
+            && slot.ident.pci_device == pci_device
+            && (slot.ident.dsn == 0 || dsn == 0 || slot.ident.dsn == dsn)
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4435,8 +4511,11 @@ fn init_gm107_fan(
     fan_auto: bool,
 ) -> Result<Option<(nv_rs_core::gpu::gm107_fan::SavedK2200Fan, usize)>, i32> {
     use core::sync::atomic::Ordering;
-    let has_pending = GM107_FAN_PENDING_COUNT.load(Ordering::Acquire) != 0;
-    // Fast-path: zero BAR0 reads and zero module pins when disabled and nothing is pending.
+    if pci_device != nv_rs_core::gpu::gm107_fan::K2200_DEVICE_ID {
+        return Ok(None);
+    }
+    let has_pending = gm107_fan_has_pending_candidate(pci, lease, pci_device);
+    // Fast-path: zero BAR0 reads when disabled and no pending record can match this die.
     if !fan_auto && !has_pending {
         return Ok(None);
     }
@@ -4446,13 +4525,13 @@ fn init_gm107_fan(
             return Err(if has_pending { -5 } else { err });
         }
     };
-    let Ok((ident, subsys)) = read_gm107_die_identity(pci, lease, &mut guard, pci_device).map(|id| (id, id.subsys)) else {
+    let Ok((ident, subsys)) =
+        read_gm107_die_identity(pci, lease, &mut guard, pci_device).map(|id| (id, id.subsys))
+    else {
         return Err(-5);
     };
     // Skip genuinely unsupported boards only after subsystem ID read succeeded without PRI fault.
-    if pci_device != nv_rs_core::gpu::gm107_fan::K2200_DEVICE_ID
-        || subsys != nv_rs_core::gpu::gm107_fan::K2200_SUBSYSTEM_ID
-    {
+    if subsys != nv_rs_core::gpu::gm107_fan::K2200_SUBSYSTEM_ID {
         return Ok(None);
     }
     if has_pending {
@@ -4460,21 +4539,38 @@ fn init_gm107_fan(
             let _lock = Gm107FanLockGuard::lock();
             let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
             let mut found = None;
+            let mut busy = false;
+            let mut ambiguous = false;
             for (idx, slot) in slots.iter_mut().enumerate() {
-                if slot.occupied
-                    && slot.pending
-                    && !slot.in_recovery
-                    && gm107_die_matches(&slot.ident, &ident)
-                {
-                    if let Some(saved) = slot.saved {
-                        slot.in_recovery = true;
-                        found = Some((idx, saved));
+                if !slot.occupied {
+                    continue;
+                }
+                if gm107_die_matches(&slot.ident, &ident) {
+                    if slot.pending && !slot.in_recovery {
+                        if let Some(saved) = slot.saved {
+                            slot.in_recovery = true;
+                            found = Some((idx, saved));
+                        } else {
+                            busy = true;
+                        }
+                    } else {
+                        busy = true;
                     }
                     break;
+                } else if slot.pending && gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
                 }
             }
-            found
-        };
+            if busy {
+                Err(-16)
+            } else if found.is_some() {
+                Ok(found)
+            } else if ambiguous {
+                Err(-5)
+            } else {
+                Ok(None)
+            }
+        }?;
         if let Some((idx, retained)) = pending_entry {
             let res = nv_rs_core::gpu::gm107_fan::restore_k2200_fan(&mut guard, &retained);
             drop(guard);
@@ -4494,13 +4590,17 @@ fn init_gm107_fan(
                 }
                 return Err(-5);
             }
-            {
+            let was_pinned = {
                 let _lock = Gm107FanLockGuard::lock();
                 let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
+                let pinned = slots[idx].module_pinned;
                 slots[idx] = EMPTY_GM107_FAN_SLOT;
-            }
+                pinned
+            };
             GM107_FAN_PENDING_COUNT.fetch_sub(1, Ordering::AcqRel);
-            gm107_fan_module_put();
+            if was_pinned {
+                gm107_fan_module_put();
+            }
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_GM107_FAN_RESTORE, retained.orig_duty_raw);
             }
@@ -4516,8 +4616,9 @@ fn init_gm107_fan(
     if !gm107_die_has_unique_id(&ident) {
         return Err(-5);
     }
-    // Pre-reserve one module pin and one recovery slot BEFORE capturing or modifying hardware.
-    if !gm107_fan_module_get() {
+    // Pre-reserve a recovery slot BEFORE capturing or modifying hardware, without self-pinning
+    // healthy runtime sessions so direct `rmmod nvidia_rs` continues to work.
+    if !unsafe { nv_rs_gpu_module_init_committed() } {
         return Err(-19);
     }
     let slot_idx = {
@@ -4525,11 +4626,14 @@ fn init_gm107_fan(
         let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
         let mut free_idx = None;
         let mut duplicate = false;
+        let mut ambiguous = false;
         for (idx, slot) in slots.iter().enumerate() {
             if slot.occupied {
                 if gm107_die_matches(&slot.ident, &ident) {
                     duplicate = true;
                     break;
+                } else if gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
                 }
             } else if free_idx.is_none() {
                 free_idx = Some(idx);
@@ -4537,6 +4641,8 @@ fn init_gm107_fan(
         }
         if duplicate {
             Err(-16)
+        } else if ambiguous {
+            Err(-5)
         } else if let Some(idx) = free_idx {
             let mut stored_ident = ident;
             copy_uuid16(&mut stored_ident.silicon_uuid, &ident.silicon_uuid);
@@ -4544,6 +4650,7 @@ fn init_gm107_fan(
                 occupied: true,
                 pending: false,
                 in_recovery: false,
+                module_pinned: false,
                 ident: stored_ident,
                 saved: None,
             };
@@ -4551,14 +4658,7 @@ fn init_gm107_fan(
         } else {
             Err(-28)
         }
-    };
-    let slot_idx = match slot_idx {
-        Ok(idx) => idx,
-        Err(err) => {
-            gm107_fan_module_put();
-            return Err(err);
-        }
-    };
+    }?;
     let Some(saved) =
         nv_rs_core::gpu::gm107_fan::capture_k2200_fan(&mut guard, pci_device, subsys, false)
     else {
@@ -4613,17 +4713,10 @@ fn restore_gm107_fan(
     saved: &nv_rs_core::gpu::gm107_fan::SavedK2200Fan,
     slot_idx: usize,
 ) -> Result<(), i32> {
-    use core::sync::atomic::Ordering;
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(g) => g,
         Err(err) => {
-            {
-                let _lock = Gm107FanLockGuard::lock();
-                let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
-                slots[slot_idx].pending = true;
-                slots[slot_idx].saved = Some(*saved);
-            }
-            GM107_FAN_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+            gm107_fan_retain_pending(slot_idx, saved);
             unsafe {
                 nv_rs_bringup_note(
                     pci,
@@ -4638,13 +4731,7 @@ fn restore_gm107_fan(
     drop(guard);
     let failed = res.is_err();
     if failed {
-        {
-            let _lock = Gm107FanLockGuard::lock();
-            let slots = unsafe { &mut *GM107_FAN_RECOVERY.0.get() };
-            slots[slot_idx].pending = true;
-            slots[slot_idx].saved = Some(*saved);
-        }
-        GM107_FAN_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+        gm107_fan_retain_pending(slot_idx, saved);
     } else {
         gm107_fan_release_reserved(slot_idx);
     }
@@ -4708,6 +4795,7 @@ struct Gm107CgRecoverySlot {
     occupied: bool,
     pending: bool,
     in_recovery: bool,
+    module_pinned: bool,
     ident: Gm107DieIdentity,
     saved: crate::kernel_vec::KernelVec<(u32, u32)>,
     saved_len: usize,
@@ -4718,6 +4806,7 @@ const EMPTY_GM107_CG_SLOT: Gm107CgRecoverySlot = Gm107CgRecoverySlot {
     occupied: false,
     pending: false,
     in_recovery: false,
+    module_pinned: false,
     ident: EMPTY_GM107_DIE_IDENTITY,
     saved: crate::kernel_vec::KernelVec::new(),
     saved_len: 0,
@@ -4778,18 +4867,91 @@ fn gm107_cg_module_put() {
 #[cfg(not(nv_rs_edu_guest))]
 fn gm107_cg_release_reserved(slot_idx: usize) {
     let mut old_vec = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
-    {
+    let was_pinned = {
         let _lock = Gm107CgLockGuard::lock();
         let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
-        old_vec.0 = core::mem::replace(&mut slots[slot_idx].saved, crate::kernel_vec::KernelVec::new());
+        old_vec.0 =
+            core::mem::replace(&mut slots[slot_idx].saved, crate::kernel_vec::KernelVec::new());
+        let pinned = slots[slot_idx].module_pinned;
         slots[slot_idx].occupied = false;
         slots[slot_idx].pending = false;
         slots[slot_idx].in_recovery = false;
+        slots[slot_idx].module_pinned = false;
         slots[slot_idx].ident = EMPTY_GM107_DIE_IDENTITY;
         slots[slot_idx].saved_len = 0;
-    }
+        pinned
+    };
     drop(old_vec);
-    gm107_cg_module_put();
+    if was_pinned {
+        gm107_cg_module_put();
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_cg_retain_pending(
+    slot_idx: usize,
+    mut saved: crate::kernel_vec::AutoKernelVec<(u32, u32)>,
+    keep: usize,
+) {
+    use core::sync::atomic::Ordering;
+    if gm107_cg_module_get() {
+        {
+            let _lock = Gm107CgLockGuard::lock();
+            let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
+            slots[slot_idx].saved =
+                core::mem::replace(&mut saved.0, crate::kernel_vec::KernelVec::new());
+            slots[slot_idx].saved_len = keep;
+            slots[slot_idx].pending = true;
+            slots[slot_idx].module_pinned = true;
+        }
+        GM107_CG_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+    } else {
+        // Module is already exiting (MODULE_STATE_GOING); release slot and free buffer outside lock.
+        let mut old_vec = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        {
+            let _lock = Gm107CgLockGuard::lock();
+            let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
+            old_vec.0 = core::mem::replace(
+                &mut slots[slot_idx].saved,
+                crate::kernel_vec::KernelVec::new(),
+            );
+            slots[slot_idx].occupied = false;
+            slots[slot_idx].pending = false;
+            slots[slot_idx].in_recovery = false;
+            slots[slot_idx].module_pinned = false;
+            slots[slot_idx].ident = EMPTY_GM107_DIE_IDENTITY;
+            slots[slot_idx].saved_len = 0;
+        }
+        drop(old_vec);
+        drop(saved);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_cg_has_pending_candidate(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+) -> bool {
+    use core::sync::atomic::Ordering;
+    if GM107_CG_PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Ok(boot) = lease.boot() else {
+        return true;
+    };
+    let dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let _lock = Gm107CgLockGuard::lock();
+    let slots = unsafe { &*GM107_CG_RECOVERY.0.get() };
+    slots.iter().any(|slot| {
+        slot.occupied
+            && slot.pending
+            && slot.ident.boot0 == boot.boot0
+            && slot.ident.pci_device == pci_device
+            && (slot.ident.dsn == 0 || dsn == 0 || slot.ident.dsn == dsn)
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4797,15 +4959,14 @@ fn gm107_cg_release_reserved(slot_idx: usize) {
 fn apply_gm107_cg(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
+    pci_device: u16,
     mode: nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode,
 ) -> Result<Option<(crate::kernel_vec::AutoKernelVec<(u32, u32)>, usize, usize)>, i32> {
     use core::sync::atomic::Ordering;
     use nv_rs_core::gpu::gm107_clock_gating::{apply_gm107_cg, MAX_GM107_CG_REGS};
 
-    let has_pending = GM107_CG_PENDING_COUNT.load(Ordering::Acquire) != 0;
-    // Fast-path: zero BAR0 reads and zero module pins when Off and no rollback is pending.
-    // Note: when a previous teardown failed on this die, Off mode still executes recovery I/O
-    // so mutated registers are never accepted as a new baseline.
+    let has_pending = gm107_cg_has_pending_candidate(pci, lease, pci_device);
+    // Fast-path: zero BAR0 reads when Off and no pending record can match this die.
     if !mode.writes_hardware() && !has_pending {
         return Ok(None);
     }
@@ -4815,7 +4976,6 @@ fn apply_gm107_cg(
             return Err(if has_pending { -5 } else { err });
         }
     };
-    let pci_device = (guard.read(0x0008_8000).map_err(|_| -5)? >> 16) as u16;
     let Ok(ident) = read_gm107_die_identity(pci, lease, &mut guard, pci_device) else {
         return Err(-5);
     };
@@ -4824,24 +4984,39 @@ fn apply_gm107_cg(
             let _lock = Gm107CgLockGuard::lock();
             let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
             let mut found = None;
+            let mut busy = false;
+            let mut ambiguous = false;
             for (idx, slot) in slots.iter_mut().enumerate() {
-                if slot.occupied
-                    && slot.pending
-                    && !slot.in_recovery
-                    && gm107_die_matches(&slot.ident, &ident)
-                {
-                    slot.in_recovery = true;
-                    let vec = core::mem::replace(
-                        &mut slot.saved,
-                        crate::kernel_vec::KernelVec::new(),
-                    );
-                    let len = slot.saved_len;
-                    found = Some((idx, crate::kernel_vec::AutoKernelVec(vec), len));
+                if !slot.occupied {
+                    continue;
+                }
+                if gm107_die_matches(&slot.ident, &ident) {
+                    if slot.pending && !slot.in_recovery {
+                        slot.in_recovery = true;
+                        let vec = core::mem::replace(
+                            &mut slot.saved,
+                            crate::kernel_vec::KernelVec::new(),
+                        );
+                        let len = slot.saved_len;
+                        found = Some((idx, crate::kernel_vec::AutoKernelVec(vec), len));
+                    } else {
+                        busy = true;
+                    }
                     break;
+                } else if slot.pending && gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
                 }
             }
-            found
-        };
+            if busy {
+                Err(-16)
+            } else if found.is_some() {
+                Ok(found)
+            } else if ambiguous {
+                Err(-5)
+            } else {
+                Ok(None)
+            }
+        }?;
         if let Some((idx, mut saved_vec, saved_len)) = pending_entry {
             let keep = saved_len.min(saved_vec.0.len());
             let (restored, failed) = nv_rs_core::gpu::gm107_clock_gating::restore_gm107_cg(
@@ -4865,18 +5040,23 @@ fn apply_gm107_cg(
                 }
                 return Err(-5);
             }
-            {
+            let was_pinned = {
                 let _lock = Gm107CgLockGuard::lock();
                 let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
+                let pinned = slots[idx].module_pinned;
                 slots[idx].occupied = false;
                 slots[idx].pending = false;
                 slots[idx].in_recovery = false;
+                slots[idx].module_pinned = false;
                 slots[idx].ident = EMPTY_GM107_DIE_IDENTITY;
                 slots[idx].saved_len = 0;
-            }
+                pinned
+            };
             drop(saved_vec);
             GM107_CG_PENDING_COUNT.fetch_sub(1, Ordering::AcqRel);
-            gm107_cg_module_put();
+            if was_pinned {
+                gm107_cg_module_put();
+            }
             unsafe { nv_rs_bringup_note(pci, NOTE_GM107_CG_RESTORE, restored) };
             if !mode.writes_hardware() {
                 return Ok(None);
@@ -4891,7 +5071,7 @@ fn apply_gm107_cg(
         return Err(-5);
     }
     drop(guard);
-    // Allocate the save buffer BEFORE pinning module or reserving a recovery slot.
+    // Allocate the save buffer BEFORE reserving a recovery slot.
     let mut saved = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
     if !saved.0.reserve(MAX_GM107_CG_REGS) {
         return Err(-12);
@@ -4901,8 +5081,9 @@ fn apply_gm107_cg(
             return Err(-12);
         }
     }
-    // Pre-reserve one module pin and one recovery slot BEFORE any CG register write.
-    if !gm107_cg_module_get() {
+    // Pre-reserve a recovery slot BEFORE any CG register write, without self-pinning
+    // healthy runtime sessions so direct `rmmod nvidia_rs` continues to work.
+    if !unsafe { nv_rs_gpu_module_init_committed() } {
         return Err(-19);
     }
     let slot_idx = {
@@ -4910,11 +5091,14 @@ fn apply_gm107_cg(
         let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
         let mut free_idx = None;
         let mut duplicate = false;
+        let mut ambiguous = false;
         for (idx, slot) in slots.iter().enumerate() {
             if slot.occupied {
                 if gm107_die_matches(&slot.ident, &ident) {
                     duplicate = true;
                     break;
+                } else if gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
                 }
             } else if free_idx.is_none() {
                 free_idx = Some(idx);
@@ -4922,29 +5106,28 @@ fn apply_gm107_cg(
         }
         if duplicate {
             Err(-16)
+        } else if ambiguous {
+            Err(-5)
         } else if let Some(idx) = free_idx {
             let mut stored_ident = ident;
             copy_uuid16(&mut stored_ident.silicon_uuid, &ident.silicon_uuid);
             slots[idx].occupied = true;
             slots[idx].pending = false;
             slots[idx].in_recovery = false;
+            slots[idx].module_pinned = false;
             slots[idx].ident = stored_ident;
             slots[idx].saved_len = 0;
             Ok(idx)
         } else {
             Err(-28)
         }
-    };
-    let slot_idx = match slot_idx {
-        Ok(idx) => idx,
+    }?;
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(g) => g,
         Err(err) => {
-            gm107_cg_module_put();
+            gm107_cg_release_reserved(slot_idx);
             return Err(err);
         }
-    };
-    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
-        gm107_cg_release_reserved(slot_idx);
-        return Ok(None);
     };
     let summary = apply_gm107_cg(&mut guard, mode, saved.0.as_mut_slice());
     drop(guard);
@@ -4968,24 +5151,15 @@ fn apply_gm107_cg(
 fn restore_gm107_cg(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
-    mut saved: crate::kernel_vec::AutoKernelVec<(u32, u32)>,
+    saved: crate::kernel_vec::AutoKernelVec<(u32, u32)>,
     saved_len: usize,
     slot_idx: usize,
 ) -> Result<(), i32> {
-    use core::sync::atomic::Ordering;
     let keep = saved_len.min(saved.0.len());
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(g) => g,
         Err(err) => {
-            {
-                let _lock = Gm107CgLockGuard::lock();
-                let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
-                slots[slot_idx].saved =
-                    core::mem::replace(&mut saved.0, crate::kernel_vec::KernelVec::new());
-                slots[slot_idx].saved_len = keep;
-                slots[slot_idx].pending = true;
-            }
-            GM107_CG_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+            gm107_cg_retain_pending(slot_idx, saved, keep);
             unsafe { nv_rs_bringup_note(pci, NOTE_GM107_CG_RESTORE, 0x8000_0000) };
             return Err(err);
         }
@@ -4996,16 +5170,9 @@ fn restore_gm107_cg(
     );
     drop(guard);
     if failed {
-        {
-            let _lock = Gm107CgLockGuard::lock();
-            let slots = unsafe { &mut *GM107_CG_RECOVERY.0.get() };
-            slots[slot_idx].saved =
-                core::mem::replace(&mut saved.0, crate::kernel_vec::KernelVec::new());
-            slots[slot_idx].saved_len = keep;
-            slots[slot_idx].pending = true;
-        }
-        GM107_CG_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+        gm107_cg_retain_pending(slot_idx, saved, keep);
     } else {
+        drop(saved);
         gm107_cg_release_reserved(slot_idx);
     }
     unsafe {
@@ -5028,6 +5195,7 @@ struct Gm107Gddr5RecoverySlot {
     occupied: bool,
     pending: bool,
     in_recovery: bool,
+    module_pinned: bool,
     ident: Gm107DieIdentity,
     saved: Option<nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot>,
 }
@@ -5037,6 +5205,7 @@ const EMPTY_GM107_GDDR5_SLOT: Gm107Gddr5RecoverySlot = Gm107Gddr5RecoverySlot {
     occupied: false,
     pending: false,
     in_recovery: false,
+    module_pinned: false,
     ident: EMPTY_GM107_DIE_IDENTITY,
     saved: None,
 };
@@ -5096,12 +5265,66 @@ fn gm107_gddr5_module_put() {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn gm107_gddr5_release_reserved(slot_idx: usize) {
-    {
+    let was_pinned = {
+        let _lock = Gm107Gddr5LockGuard::lock();
+        let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+        let pinned = slots[slot_idx].module_pinned;
+        slots[slot_idx] = EMPTY_GM107_GDDR5_SLOT;
+        pinned
+    };
+    if was_pinned {
+        gm107_gddr5_module_put();
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_gddr5_retain_pending(
+    slot_idx: usize,
+    snap: &nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
+) {
+    use core::sync::atomic::Ordering;
+    if gm107_gddr5_module_get() {
+        {
+            let _lock = Gm107Gddr5LockGuard::lock();
+            let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+            slots[slot_idx].pending = true;
+            slots[slot_idx].module_pinned = true;
+            slots[slot_idx].saved = Some(*snap);
+        }
+        GM107_GDDR5_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+    } else {
+        // Module is already exiting (MODULE_STATE_GOING); release slot instead of leaking it.
         let _lock = Gm107Gddr5LockGuard::lock();
         let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
         slots[slot_idx] = EMPTY_GM107_GDDR5_SLOT;
     }
-    gm107_gddr5_module_put();
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_gddr5_has_pending_candidate(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+) -> bool {
+    use core::sync::atomic::Ordering;
+    if GM107_GDDR5_PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Ok(boot) = lease.boot() else {
+        return true;
+    };
+    let dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let _lock = Gm107Gddr5LockGuard::lock();
+    let slots = unsafe { &*GM107_GDDR5_RECOVERY.0.get() };
+    slots.iter().any(|slot| {
+        slot.occupied
+            && slot.pending
+            && slot.ident.boot0 == boot.boot0
+            && slot.ident.pci_device == pci_device
+            && (slot.ident.dsn == 0 || dsn == 0 || slot.ident.dsn == dsn)
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5115,8 +5338,11 @@ fn apply_gm107_gddr5_timings(
     use core::sync::atomic::Ordering;
     use nv_rs_core::gpu::gm107_gddr5_timings as g5;
 
-    let has_pending = GM107_GDDR5_PENDING_COUNT.load(Ordering::Acquire) != 0;
-    // Fast-path: zero BAR0 reads and zero module pins when Stock and nothing is pending.
+    if pci_device != g5::K2200_DEVICE_ID {
+        return Ok(None);
+    }
+    let has_pending = gm107_gddr5_has_pending_candidate(pci, lease, pci_device);
+    // Fast-path: zero BAR0 reads when Stock and no pending record can match this die.
     if !profile.writes_hardware() && !has_pending {
         return Ok(None);
     }
@@ -5126,11 +5352,13 @@ fn apply_gm107_gddr5_timings(
             return Err(if has_pending { -5 } else { err });
         }
     };
-    let Ok((ident, subsys)) = read_gm107_die_identity(pci, lease, &mut guard, pci_device).map(|id| (id, id.subsys)) else {
+    let Ok((ident, subsys)) =
+        read_gm107_die_identity(pci, lease, &mut guard, pci_device).map(|id| (id, id.subsys))
+    else {
         return Err(-5);
     };
     // Skip genuinely unsupported boards only after subsystem ID read succeeded without PRI fault.
-    if pci_device != g5::K2200_DEVICE_ID || subsys != g5::K2200_SUBSYSTEM_ID {
+    if subsys != g5::K2200_SUBSYSTEM_ID {
         return Ok(None);
     }
     if has_pending {
@@ -5138,21 +5366,38 @@ fn apply_gm107_gddr5_timings(
             let _lock = Gm107Gddr5LockGuard::lock();
             let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
             let mut found = None;
+            let mut busy = false;
+            let mut ambiguous = false;
             for (idx, slot) in slots.iter_mut().enumerate() {
-                if slot.occupied
-                    && slot.pending
-                    && !slot.in_recovery
-                    && gm107_die_matches(&slot.ident, &ident)
-                {
-                    if let Some(snap) = slot.saved {
-                        slot.in_recovery = true;
-                        found = Some((idx, snap));
+                if !slot.occupied {
+                    continue;
+                }
+                if gm107_die_matches(&slot.ident, &ident) {
+                    if slot.pending && !slot.in_recovery {
+                        if let Some(snap) = slot.saved {
+                            slot.in_recovery = true;
+                            found = Some((idx, snap));
+                        } else {
+                            busy = true;
+                        }
+                    } else {
+                        busy = true;
                     }
                     break;
+                } else if slot.pending && gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
                 }
             }
-            found
-        };
+            if busy {
+                Err(-16)
+            } else if found.is_some() {
+                Ok(found)
+            } else if ambiguous {
+                Err(-5)
+            } else {
+                Ok(None)
+            }
+        }?;
         if let Some((idx, retained)) = pending_entry {
             let ok = g5::restore_gm107_gddr5(&mut guard, &retained).is_ok();
             drop(guard);
@@ -5167,13 +5412,17 @@ fn apply_gm107_gddr5_timings(
                 }
                 return Err(-5);
             }
-            {
+            let was_pinned = {
                 let _lock = Gm107Gddr5LockGuard::lock();
                 let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+                let pinned = slots[idx].module_pinned;
                 slots[idx] = EMPTY_GM107_GDDR5_SLOT;
-            }
+                pinned
+            };
             GM107_GDDR5_PENDING_COUNT.fetch_sub(1, Ordering::AcqRel);
-            gm107_gddr5_module_put();
+            if was_pinned {
+                gm107_gddr5_module_put();
+            }
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0);
             }
@@ -5189,8 +5438,9 @@ fn apply_gm107_gddr5_timings(
     if !gm107_die_has_unique_id(&ident) {
         return Err(-5);
     }
-    // Pre-reserve one module pin and one recovery slot BEFORE any FBPA timing write.
-    if !gm107_gddr5_module_get() {
+    // Pre-reserve a recovery slot BEFORE any FBPA timing write, without self-pinning
+    // healthy runtime sessions so direct `rmmod nvidia_rs` continues to work.
+    if !unsafe { nv_rs_gpu_module_init_committed() } {
         return Err(-19);
     }
     let slot_idx = {
@@ -5198,11 +5448,14 @@ fn apply_gm107_gddr5_timings(
         let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
         let mut free_idx = None;
         let mut duplicate = false;
+        let mut ambiguous = false;
         for (idx, slot) in slots.iter().enumerate() {
             if slot.occupied {
                 if gm107_die_matches(&slot.ident, &ident) {
                     duplicate = true;
                     break;
+                } else if gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
                 }
             } else if free_idx.is_none() {
                 free_idx = Some(idx);
@@ -5210,6 +5463,8 @@ fn apply_gm107_gddr5_timings(
         }
         if duplicate {
             Err(-16)
+        } else if ambiguous {
+            Err(-5)
         } else if let Some(idx) = free_idx {
             let mut stored_ident = ident;
             copy_uuid16(&mut stored_ident.silicon_uuid, &ident.silicon_uuid);
@@ -5217,6 +5472,7 @@ fn apply_gm107_gddr5_timings(
                 occupied: true,
                 pending: false,
                 in_recovery: false,
+                module_pinned: false,
                 ident: stored_ident,
                 saved: None,
             };
@@ -5224,14 +5480,7 @@ fn apply_gm107_gddr5_timings(
         } else {
             Err(-28)
         }
-    };
-    let slot_idx = match slot_idx {
-        Ok(idx) => idx,
-        Err(err) => {
-            gm107_gddr5_module_put();
-            return Err(err);
-        }
-    };
+    }?;
     let res = g5::apply_gm107_gddr5(&mut guard, pci_device, subsys, profile);
     drop(guard);
     match res {
@@ -5251,13 +5500,7 @@ fn apply_gm107_gddr5_timings(
             Ok(None)
         }
         Err(g5::Gm107Gddr5Error::RollbackFailed(snap)) => {
-            {
-                let _lock = Gm107Gddr5LockGuard::lock();
-                let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
-                slots[slot_idx].pending = true;
-                slots[slot_idx].saved = Some(snap);
-            }
-            GM107_GDDR5_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+            gm107_gddr5_retain_pending(slot_idx, &snap);
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0x8000_0001);
             }
@@ -5278,17 +5521,10 @@ fn restore_gm107_gddr5_timings(
     snap: &nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
     slot_idx: usize,
 ) -> Result<(), i32> {
-    use core::sync::atomic::Ordering;
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(g) => g,
         Err(err) => {
-            {
-                let _lock = Gm107Gddr5LockGuard::lock();
-                let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
-                slots[slot_idx].pending = true;
-                slots[slot_idx].saved = Some(*snap);
-            }
-            GM107_GDDR5_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+            gm107_gddr5_retain_pending(slot_idx, snap);
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0x8000_0001);
             }
@@ -5300,13 +5536,7 @@ fn restore_gm107_gddr5_timings(
     if ok {
         gm107_gddr5_release_reserved(slot_idx);
     } else {
-        {
-            let _lock = Gm107Gddr5LockGuard::lock();
-            let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
-            slots[slot_idx].pending = true;
-            slots[slot_idx].saved = Some(*snap);
-        }
-        GM107_GDDR5_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+        gm107_gddr5_retain_pending(slot_idx, snap);
     }
     unsafe {
         nv_rs_bringup_note(
@@ -5362,7 +5592,7 @@ unsafe fn run_legacy_runtime_park_session(
     };
     #[cfg(not(nv_rs_edu_guest))]
     let (gm107_cg_saved, gm107_cg_err) = if profile.id == ChipId::Gm107 {
-        match apply_gm107_cg(pci, lease, gm107_cg_mode) {
+        match apply_gm107_cg(pci, lease, pci_device, gm107_cg_mode) {
             Ok(saved) => (saved, None),
             Err(err) => (None, Some(err)),
         }

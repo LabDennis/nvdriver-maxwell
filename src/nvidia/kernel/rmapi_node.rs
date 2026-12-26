@@ -7096,6 +7096,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mem_util_pct = util.mem_pct.min(100);
             f.live_gpu_util_pct
         } else {
+            f.live_mem_util_pct = 0;
             let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
                 rd(0x00_0200),
                 rd(0x40_9b00),
@@ -7311,6 +7312,25 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
             let (fb, gr) = (idx::u32(&reply, at + 8), idx::u32(&reply, at + 136));
             assert_eq!((idx::u64(&reply, at), fb, gr), sample);
         }
+        // A missing PMU sample clears stale memory utilization while preserving GR fallback.
+        update_live_telemetry(
+            pci,
+            0,
+            Some(nv_rs_core::gpu::pmu_pmgr::HwUtil {
+                gpu_pct: 50,
+                mem_pct: 25,
+                video: Default::default(),
+            }),
+            None,
+            None,
+            true,
+        );
+        assert_eq!((*node).gpus.facts(gpu_id).unwrap().live_mem_util_pct, 25);
+        fixture_mmio_set(0x40_0700, 1);
+        update_live_telemetry(pci, 0, None, None, None, true);
+        let facts = (*node).gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.live_mem_util_pct, 0);
+        assert_eq!(facts.live_gpu_util_pct, 75);
         nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
         fixture_mmio_disable();

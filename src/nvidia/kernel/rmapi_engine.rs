@@ -2549,6 +2549,7 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     pub maxwell_irq: *mut c_void,
     pub maxwell_saved_pfifo_en: u32,
+    pub maxwell_saved_pmc_msk0: u32,
     /// Slot index in `LIVE_IRQ_CONTEXTS` (`0..MAX_LIVE_GPUS`), or `u8::MAX` for standalone test engines.
     irq_ctx_slot: u8,
     /// Monotonic activation generation bumped on every `activate` / `deactivate` so
@@ -2833,6 +2834,7 @@ impl LiveEngine {
             bound_irq_gen: 0,
             maxwell_irq: core::ptr::null_mut(),
             maxwell_saved_pfifo_en: u32::MAX,
+            maxwell_saved_pmc_msk0: u32::MAX,
             irq_ctx_slot: u8::MAX,
             runtime_gen: 0,
             scrub_ce: ScrubCeState::empty(),
@@ -10963,7 +10965,7 @@ impl LiveEngine {
         {
             use legacy_hal::maxwell_irq::{
                 maxwell_pbdma_mask, MAXWELL_PFIFO_CFG0, MAXWELL_PFIFO_INTR_0_PBDMA_INTR,
-                MAXWELL_PFIFO_INTR_EN_0,
+                MAXWELL_PFIFO_INTR_EN_0, MAXWELL_PMC_BIT_PFIFO, MAXWELL_PMC_INTR_MSK_0,
             };
             if !chip.is_maxwell()
                 || !self.active
@@ -10985,11 +10987,17 @@ impl LiveEngine {
             if pbdma_mask == 0 {
                 return;
             }
+            let saved_msk0 = self.rd32(u64::from(MAXWELL_PMC_INTR_MSK_0));
+            if saved_msk0 == u32::MAX {
+                return;
+            }
             let saved_en = self.rd32(u64::from(MAXWELL_PFIFO_INTR_EN_0));
             if saved_en == u32::MAX {
                 return;
             }
+            self.maxwell_saved_pmc_msk0 = saved_msk0;
             self.maxwell_saved_pfifo_en = saved_en;
+            self.wr32(u64::from(MAXWELL_PMC_INTR_MSK_0), MAXWELL_PMC_BIT_PFIFO);
             self.wr32(
                 u64::from(MAXWELL_PFIFO_INTR_EN_0),
                 saved_en | MAXWELL_PFIFO_INTR_0_PBDMA_INTR,
@@ -11009,7 +11017,9 @@ impl LiveEngine {
             };
             if rc != 0 || irq.is_null() {
                 self.wr32(u64::from(MAXWELL_PFIFO_INTR_EN_0), saved_en);
+                self.wr32(u64::from(MAXWELL_PMC_INTR_MSK_0), saved_msk0);
                 self.maxwell_saved_pfifo_en = u32::MAX;
+                self.maxwell_saved_pmc_msk0 = u32::MAX;
                 mctx.pci.store(core::ptr::null_mut(), Ordering::Release);
                 unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0085, rc as u32) };
                 return;
@@ -11018,7 +11028,9 @@ impl LiveEngine {
             if arm_rc != 0 {
                 let _ = unsafe { nv_rs_irq_close(irq) };
                 self.wr32(u64::from(MAXWELL_PFIFO_INTR_EN_0), saved_en);
+                self.wr32(u64::from(MAXWELL_PMC_INTR_MSK_0), saved_msk0);
                 self.maxwell_saved_pfifo_en = u32::MAX;
+                self.maxwell_saved_pmc_msk0 = u32::MAX;
                 mctx.pci.store(core::ptr::null_mut(), Ordering::Release);
                 unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0085, arm_rc as u32) };
                 return;
@@ -11032,7 +11044,9 @@ impl LiveEngine {
     fn disarm_maxwell_irq(&mut self) {
         #[cfg(not(nv_rs_edu_guest))]
         {
-            use legacy_hal::maxwell_irq::{MAXWELL_PFIFO_INTR_EN_0, MAXWELL_PMC_INTR_EN_0};
+            use legacy_hal::maxwell_irq::{
+                MAXWELL_PFIFO_INTR_EN_0, MAXWELL_PMC_INTR_EN_0, MAXWELL_PMC_INTR_MSK_0,
+            };
             if self.maxwell_irq.is_null() {
                 return;
             }
@@ -11052,10 +11066,17 @@ impl LiveEngine {
                             self.maxwell_saved_pfifo_en,
                         );
                     }
+                    if self.maxwell_saved_pmc_msk0 != u32::MAX {
+                        self.wr32(
+                            u64::from(MAXWELL_PMC_INTR_MSK_0),
+                            self.maxwell_saved_pmc_msk0,
+                        );
+                    }
                     self.wr32(u64::from(MAXWELL_PMC_INTR_EN_0), 0);
                     let _ = self.rd32(u64::from(MAXWELL_PMC_INTR_EN_0));
                 }
                 self.maxwell_saved_pfifo_en = u32::MAX;
+                self.maxwell_saved_pmc_msk0 = u32::MAX;
                 if let Some(mctx) = MAXWELL_IRQ_CONTEXTS.get(usize::from(self.irq_ctx_slot)) {
                     mctx.armed.store(false, Ordering::Release);
                     mctx.stuck.store(false, Ordering::Release);

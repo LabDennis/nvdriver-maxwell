@@ -3013,6 +3013,8 @@ pub mod maxwell_irq {
 
     pub const MAXWELL_PMC_INTR_0: u32 = 0x0000_0100;
     pub const MAXWELL_PMC_INTR_EN_0: u32 = 0x0000_0140;
+    pub const MAXWELL_PMC_INTR_MSK_0: u32 = 0x0000_0640;
+    pub const MAXWELL_PMC_BIT_PFIFO: u32 = 0x0000_0100;
     pub const MAXWELL_PFIFO_CFG0: u32 = 0x0000_2004;
     pub const MAXWELL_PFIFO_INTR_0: u32 = 0x0000_2100;
     pub const MAXWELL_PFIFO_INTR_EN_0: u32 = 0x0000_2140;
@@ -6445,6 +6447,11 @@ mod tests {
     #[test]
     fn maxwell_irq_top_unmask_and_burst_drain() {
         use maxwell_irq::*;
+
+        assert_eq!(
+            (MAXWELL_PMC_INTR_MSK_0, MAXWELL_PMC_BIT_PFIFO),
+            (0x0000_0640, 0x0000_0100)
+        );
 
         let mut io = MockMaxwellIrqIo {
             pmc0: 0,

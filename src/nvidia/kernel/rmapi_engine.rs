@@ -9470,7 +9470,7 @@ impl LiveEngine {
             self.pagepool_phys = 0;
             self.attrib_cb_phys = 0;
         }
-        if gv100_bar1_clean {
+        if gv100_bar1_clean && bar1_clean {
             self.bar1_identity_base = 0;
             self.bar1_identity_bytes = 0;
         }
@@ -9816,6 +9816,8 @@ impl LiveEngine {
             return Ok(());
         };
         binding.ready = false;
+        self.bar1_identity_base = 0;
+        self.bar1_identity_bytes = 0;
         let binding = *binding;
         let userd = self.write_pascal_register(u64::from(BAR1_USERD_BASE), binding.previous_userd);
         let block = self.write_pascal_register(u64::from(BAR1_BLOCK), binding.previous_block);
@@ -10193,6 +10195,56 @@ impl LiveEngine {
     }
 
     #[inline(never)]
+    fn verify_maxwell_bar1_identity(&self, id_base: u64, id_bytes: u64, pde_span: u64) -> bool {
+        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
+
+        let p0 = if id_bytes > 0x10_1000 { 0x10_0000 } else { 0 };
+        let has_p1 = id_base.saturating_add(id_bytes) > pde_span;
+        let p1 = if has_p1 { pde_span - id_base } else { 0 };
+        let count = if has_p1 { 2 } else { 1 };
+        let probes = [p0, p1];
+
+        for &phys in &probes[..count] {
+            let Some(orig) = self.pramin_read32_checked(phys) else {
+                return false;
+            };
+            let pat = 0x73c1_1d01u32 ^ ((phys >> 12) as u32);
+            self.pramin_write32(phys, pat);
+            if self.flush_pascal_bar1().is_err() {
+                self.pramin_write32(phys, orig);
+                let _ = self.flush_pascal_bar1();
+                return false;
+            }
+            if unsafe { nv_rs_pci_bar1_map(self.pci, id_base + phys, Span::PAGE) } != 0 {
+                self.pramin_write32(phys, orig);
+                let _ = self.flush_pascal_bar1();
+                return false;
+            }
+            let mut val = 0u32;
+            let rd_rc = unsafe { nv_rs_pci_bar1_read32(self.pci, 0, &mut val) };
+            let ok_rd = rd_rc == 0 && val == pat;
+            let wr_rc = if ok_rd {
+                unsafe { nv_rs_pci_bar1_write32(self.pci, 0, !pat) }
+            } else {
+                -5
+            };
+            unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+            let flushed = self.flush_pascal_bar1().is_ok();
+            let observed = if ok_rd && wr_rc == 0 && flushed {
+                self.pramin_read32_checked(phys)
+            } else {
+                None
+            };
+            self.pramin_write32(phys, orig);
+            let _ = self.flush_pascal_bar1();
+            if observed != Some(!pat) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline(never)]
     fn bind_maxwell_userd_bar1(&mut self, data: u64, bytes: u64) -> Result<(), i32> {
         use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
         use nv_rs_core::mmu::bar1_setup::BAR1_BLOCK;
@@ -10201,7 +10253,7 @@ impl LiveEngine {
 
         const PDE_BYTES: u64 = 0x1_0000;
         const PT_BYTES: u64 = 0x4_0000;
-        const TOTAL_BYTES: u64 = PDE_BYTES + PT_BYTES + Span::PAGE;
+        const BIG_PT_BYTES: u64 = 0x2000;
 
         let reg = u64::from(BAR1_BLOCK);
         let previous = self.read_pri_register(BAR1_BLOCK).ok_or(-5)?;
@@ -10223,16 +10275,31 @@ impl LiveEngine {
         {
             return Err(-22);
         }
-        let table = self.alloc_vram(TOTAL_BYTES, Span::PAGE).ok_or(-12)?;
+        let big_128k = match self.arch_mode {
+            EngineArchMode::Maxwell(chip) if chip.is_maxwell_gen1() => {
+                let mmu_ctrl = self
+                    .read_pri_register(mmu_v1::NV_PFB_PRI_MMU_CTRL)
+                    .ok_or(-5)?;
+                (mmu_ctrl & mmu_v1::MMU_CTRL_VM_PG_SIZE_64K) == 0
+            }
+            _ => true,
+        };
+        let (id_base, id_bytes, num_pdes) =
+            mmu_v1::maxwell_bar1_identity_layout(aperture, self.vram_floor, big_128k);
+        if id_bytes != 0 && Span::VA + bytes > mmu_v1::MAXWELL_BAR1_IDENTITY_BASE {
+            return Err(-22);
+        }
+        let big_pts_bytes = (num_pdes as u64) * BIG_PT_BYTES;
+        let total_bytes = PDE_BYTES + PT_BYTES + big_pts_bytes + Span::PAGE;
+        let table = self.alloc_vram(total_bytes, Span::PAGE).ok_or(-12)?;
         let pde_phys = table;
         let pt_phys = table + PDE_BYTES;
-        let instance = table + PDE_BYTES + PT_BYTES;
+        let big_pts_phys = pt_phys + PT_BYTES;
+        let instance = big_pts_phys + big_pts_bytes;
         self.pramin_zero_pascal_checked(pde_phys, 0x1000)?;
-        self.pramin_zero_pascal_checked(pt_phys + 0x1000, 0x2000)?;
+        self.pramin_zero_pascal_checked(pt_phys, 0x2000)?;
         self.pramin_zero_pascal_checked(instance, Span::PAGE)?;
 
-        let pde = uvm_mmu_v1::make_pde(None, Some((pt_phys, true)));
-        self.pramin_write64(pde_phys, pde);
         let start_pte = Span::VA >> 12;
         let pages = bytes / Span::PAGE;
         for page in 0..pages {
@@ -10245,9 +10312,63 @@ impl LiveEngine {
             self.pramin_write64(pt_phys + (start_pte + page) * 8, pte);
         }
 
+        let big_shift: u32 = if big_128k { 17 } else { 16 };
+        let big_page: u64 = 1u64 << big_shift;
+        let pde_span: u64 = big_page << 10;
+        if id_bytes != 0 {
+            let id_end_va = id_base + id_bytes;
+            let first_id_slot = id_base >> big_shift;
+            let pde0_end_slot = id_end_va.min(pde_span) >> big_shift;
+            for slot in 0..1024u64 {
+                let pte = if slot < first_id_slot {
+                    0
+                } else if slot < pde0_end_slot {
+                    uvm_mmu_v1::make_pte(
+                        uvm_mmu_v1::Aperture::Video,
+                        (slot << big_shift) - id_base,
+                        Protection::ReadWriteAtomic,
+                        false,
+                    )
+                } else {
+                    uvm_mmu_v1::unmapped_pte(big_page)
+                };
+                self.pramin_write64(big_pts_phys + slot * 8, pte);
+            }
+            let pde0 = uvm_mmu_v1::make_pde(Some((big_pts_phys, true)), Some((pt_phys, true)));
+            self.pramin_write64(pde_phys, pde0);
+
+            for p in 1..num_pdes {
+                let big_pt_p = big_pts_phys + (p as u64) * BIG_PT_BYTES;
+                let pde_va_base = (p as u64) * pde_span;
+                for slot in 0..1024u64 {
+                    let va = pde_va_base + (slot << big_shift);
+                    let pte = if va < id_end_va {
+                        uvm_mmu_v1::make_pte(
+                            uvm_mmu_v1::Aperture::Video,
+                            va - id_base,
+                            Protection::ReadWriteAtomic,
+                            false,
+                        )
+                    } else {
+                        0
+                    };
+                    self.pramin_write64(big_pt_p + slot * 8, pte);
+                }
+                let pde = uvm_mmu_v1::make_pde(Some((big_pt_p, true)), None);
+                self.pramin_write64(pde_phys + (p as u64) * 8, pde);
+            }
+        } else {
+            let pde = uvm_mmu_v1::make_pde(None, Some((pt_phys, true)));
+            self.pramin_write64(pde_phys, pde);
+        }
+
         let pdb_lo = (pde_phys as u32) & !0xfff;
         let pdb_hi = (pde_phys >> 32) as u32;
-        let limit = Span::VA + bytes - 1;
+        let limit = if id_bytes != 0 {
+            id_base + id_bytes - 1
+        } else {
+            Span::VA + bytes - 1
+        };
         self.pramin_write32(instance + 0x200, pdb_lo);
         self.pramin_write32(instance + 0x204, pdb_hi);
         self.pramin_write64(instance + 0x208, limit);
@@ -10339,6 +10460,17 @@ impl LiveEngine {
         }
         if let Some(binding) = &mut self.pascal_userd_bar1 {
             binding.ready = true;
+        }
+        if id_bytes != 0 {
+            if self.verify_maxwell_bar1_identity(id_base, id_bytes, pde_span) {
+                self.bar1_identity_base = id_base;
+                self.bar1_identity_bytes = id_bytes;
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0080, (id_bytes >> 20) as u32) };
+            } else {
+                self.bar1_identity_base = 0;
+                self.bar1_identity_bytes = 0;
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0081, 0) };
+            }
         }
         unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0075, userd) };
         Ok(())

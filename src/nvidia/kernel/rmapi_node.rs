@@ -1709,8 +1709,19 @@ fn runtime_bar1_window(gpu_id: u32, boot0: u32) -> nv_rs_core::mmu::bar1_setup::
                     RuntimeBar1Window::Unmapped
                 }
             }
-            crate::rmapi_engine::EngineArchMode::Maxwell(_)
-            | crate::rmapi_engine::EngineArchMode::Pascal(_) => RuntimeBar1Window::LegacyAperture,
+            crate::rmapi_engine::EngineArchMode::Maxwell(_) => {
+                if e.bar1_identity_base != 0 && e.bar1_identity_bytes != 0 {
+                    RuntimeBar1Window::Mapped {
+                        base: e.bar1_identity_base,
+                        bytes: e.bar1_identity_bytes,
+                    }
+                } else if e.has_pascal_userd_bar1() {
+                    RuntimeBar1Window::Unmapped
+                } else {
+                    RuntimeBar1Window::LegacyAperture
+                }
+            }
+            crate::rmapi_engine::EngineArchMode::Pascal(_) => RuntimeBar1Window::LegacyAperture,
         };
     }
     let (gsp_base, gsp_bytes) = crate::gsp_bringup::bar1_identity_window_locked(gpu_id);
@@ -7954,18 +7965,31 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .map_or((false, false), |f| (f.ecc_enabled, f.has_flash_page_list()));
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
-        let has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))
+        let (has_pascal_userd_bar1, maxwell_bar1_bytes) = (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
-            .is_some_and(|engine| engine.has_pascal_userd_bar1());
-        if retired_pages.is_ok()
-            && let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id)
-        {
-            activate_live_fan_slot_locked(facts, gpu_id);
-            if let Some(log) = (&mut *node).gpus.clock_log_mut(gpu_id) {
-                log.clear();
+            .map_or((false, 0), |engine| {
+                let id_bytes = if engine.arch_mode.is_maxwell() && engine.bar1_identity_base != 0 {
+                    engine.bar1_identity_bytes
+                } else {
+                    0
+                };
+                (engine.has_pascal_userd_bar1(), id_bytes)
+            });
+        if retired_pages.is_ok() {
+            if maxwell_bar1_bytes != 0 && maxwell_bar1_bytes <= legacy_video_last {
+                (&mut *node)
+                    .classes
+                    .memory
+                    .set_bar1_mappable_end(gpu_id, maxwell_bar1_bytes);
             }
-            if let Some(log) = (&mut *node).gpus.util_log_mut(gpu_id) {
-                log.clear();
+            if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
+                activate_live_fan_slot_locked(facts, gpu_id);
+                if let Some(log) = (&mut *node).gpus.clock_log_mut(gpu_id) {
+                    log.clear();
+                }
+                if let Some(log) = (&mut *node).gpus.util_log_mut(gpu_id) {
+                    log.clear();
+                }
             }
         }
         drop(node_guard);
@@ -8045,6 +8069,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             (legacy_pma_base, legacy_pma_limit),
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
+        if maxwell_bar1_bytes != 0 {
+            mark_bar1_static_ready(gpu_id, maxwell_bar1_bytes);
+        }
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
         }
@@ -8136,6 +8163,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 node.classes
                     .memory
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
+                node.classes.memory.set_bar1_mappable_end(gpu_id, 0);
             }
             // Its engine made the eviction copies; those of a GPU with GSP firmware end in `on_ga10x_dma_quiesced`.
             let gv100 = (*ptr::addr_of!(LIVE_ENGINES))

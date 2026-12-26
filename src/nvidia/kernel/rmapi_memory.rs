@@ -319,7 +319,9 @@ pub struct KernelOs;
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
+        if (super::pascal_userd_bar1_active(gpu) && super::bar1_identity_bytes(gpu) == 0)
+            || super::bar1_identity_unmapped(gpu)
+        {
             // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
@@ -384,7 +386,9 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
     let mut address = 0u64;
     let mut owner = 0u64;
     #[cfg(not(nv_rs_edu_guest))]
-    if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
+    if (super::pascal_userd_bar1_active(gpu) && super::bar1_identity_bytes(gpu) == 0)
+        || super::bar1_identity_unmapped(gpu)
+    {
         // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
         return Err(status::NOT_SUPPORTED);
     }

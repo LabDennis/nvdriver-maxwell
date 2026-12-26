@@ -10547,6 +10547,23 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
     return nv_rs_rmapi_map_io(gpu_id, true, offset, length, true, descriptor, address);
 }
 
+static bool nv_rs_gpu_static_bar1_admitted(int minor)
+{
+    unsigned long flags;
+    bool ok = false;
+
+    if (minor < 0 || minor >= NV_RS_RMAPI_MAX_GPUS)
+        return false;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    {
+        const struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];
+        ok = node->live && node->userd_runtime_live && !node->userd_pm_lost &&
+             node->dyn_bar1_configured && node->dyn_bar1_static_end != 0;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return ok;
+}
+
 /* Attaches a BAR1 video-memory IO mapping context (0x40 video memory / USERD) to a
  * device-node file and returns BAR1 + offset. Sub-page lengths/offsets (e.g. 0x200-byte
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
@@ -10574,8 +10591,9 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
-        /* Do not create an identity-window mapping before or after BAR1 takeover. */
+    } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines() &&
+               !nv_rs_gpu_static_bar1_admitted(context->gpu)) {
+        /* Do not create an identity-window mapping without a verified BAR1 identity window. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
     } else if (nv_rs_dyn_bar1_file_busy(context)) {
         status = NV_RS_STATUS_STATE_IN_USE;
@@ -10707,6 +10725,11 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         context->gpu >= NV_RS_RMAPI_MAX_GPUS || !nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines() &&
+        !nv_rs_gpu_static_bar1_admitted(context->gpu)) {
+        fput(target);
+        return 0x56; /* NV_ERR_NOT_SUPPORTED */
     }
     if (nv_rs_dyn_bar1_file_busy(context)) {
         fput(target);

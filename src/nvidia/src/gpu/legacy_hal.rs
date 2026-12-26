@@ -871,6 +871,45 @@ pub mod mmu_v1 {
         }
     }
 
+    /// Start of Maxwell's static 1:1 BAR1 VRAM identity window (4 MiB), strictly above
+    /// the USERD pool `[0x20_0000, 0x40_0000)` on all Maxwell GPUs.
+    pub const MAXWELL_BAR1_IDENTITY_BASE: u64 = 0x40_0000;
+    /// Maximum number of PDEs populated for Maxwell's static BAR1 identity window.
+    pub const MAXWELL_BAR1_MAX_ID_PDES: usize = 8;
+
+    /// Computes `(id_base, id_bytes, num_pdes)` for Maxwell's static 1:1 BAR1 VRAM identity window.
+    /// Clamps `id_bytes` to the PCI BAR1 aperture above [`MAXWELL_BAR1_IDENTITY_BASE`], the
+    /// [`MAXWELL_BAR1_MAX_ID_PDES`] directory cap, and `vram_floor`, aligned down to big-page size.
+    pub const fn maxwell_bar1_identity_layout(
+        aperture: u64,
+        vram_floor: u64,
+        big_128k: bool,
+    ) -> (u64, u64, usize) {
+        let big_shift: u32 = if big_128k { 17 } else { 16 };
+        let big_page = 1u64 << big_shift;
+        let pde_span = big_page << 10;
+        let bar1_avail = aperture.saturating_sub(MAXWELL_BAR1_IDENTITY_BASE);
+        let pde_avail =
+            (MAXWELL_BAR1_MAX_ID_PDES as u64 * pde_span).saturating_sub(MAXWELL_BAR1_IDENTITY_BASE);
+        let min_avail = if bar1_avail < pde_avail {
+            bar1_avail
+        } else {
+            pde_avail
+        };
+        let capped = if min_avail < vram_floor {
+            min_avail
+        } else {
+            vram_floor
+        };
+        let id_bytes = capped & !(big_page - 1);
+        if id_bytes == 0 {
+            return (0, 0, 0);
+        }
+        let id_end_va = MAXWELL_BAR1_IDENTITY_BASE + id_bytes;
+        let num_pdes = id_end_va.div_ceil(pde_span) as usize;
+        (MAXWELL_BAR1_IDENTITY_BASE, id_bytes, num_pdes)
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct TlbInvalidateParams {
         pub pdb_phys: u64,
@@ -3348,6 +3387,28 @@ mod tests {
                 reg: 0x100cbc,
                 val: 0x8000_00c1
             }
+        );
+
+        // Maxwell static BAR1 identity window layout.
+        assert_eq!(
+            mmu_v1::maxwell_bar1_identity_layout(0x1000_0000, 0xf800_0000, true),
+            (0x40_0000, 0x0fc0_0000, 2)
+        );
+        assert_eq!(
+            mmu_v1::maxwell_bar1_identity_layout(0x1000_0000, 0xf800_0000, false),
+            (0x40_0000, 0x0fc0_0000, 4)
+        );
+        assert_eq!(
+            mmu_v1::maxwell_bar1_identity_layout(0x1000_0000, 0x0101_0000, true),
+            (0x40_0000, 0x0100_0000, 1)
+        );
+        assert_eq!(
+            mmu_v1::maxwell_bar1_identity_layout(0x40_0000, 0xf800_0000, true),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            mmu_v1::maxwell_bar1_identity_layout(0x8000_0000, 0x1_0000_0000, true),
+            (0x40_0000, 0x3fc0_0000, 8)
         );
     }
 

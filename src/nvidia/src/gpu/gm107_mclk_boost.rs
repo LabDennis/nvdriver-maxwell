@@ -438,6 +438,71 @@ impl SavedK2200Mclk {
         mode1_shadow: [0; 8],
         mode2_shadow: [0; 8],
     };
+
+    /// Stack-allocated blank snapshot using an opaque `u32` zero so LLVM emits
+    /// inline stores instead of a kernel-banned `memset` call.
+    #[inline(always)]
+    fn empty_on_stack() -> Self {
+        let z = core::hint::black_box(0u32);
+        Self {
+            captured: false,
+            fb_pause_acked: false,
+            disp_fb_lock: z,
+            arb_400: z,
+            arb_410: z,
+            arb_420: z,
+            arb_440: z,
+            arb_444: z,
+            arb_468: z,
+            dram_cfg: z,
+            dram_coeff: z,
+            ref_cfg: z,
+            ref_cfg2: z,
+            ref_mode: z,
+            ref_sync: z,
+            ref_coeff: z,
+            ref_ssd0: z,
+            ref_ssd1: z,
+            mclk_ref_src: z,
+            mclk_div: z,
+            mclk_mode_sel: z,
+            mclk_src_sel: z,
+            fbpa_cfg0: z,
+            fbpa_refctrl: z,
+            timings: [z; 11],
+            r10f250: z,
+            r10f60c: z,
+            r10f610: z,
+            r10f614: z,
+            r10f65c: z,
+            r10f698: z,
+            r10f69c: z,
+            r10f6b8: z,
+            r10f6bc: z,
+            r10f800: z,
+            r10f808: z,
+            r10f824: z,
+            r10f82c: z,
+            r10f830: z,
+            r10f870: z,
+            r100778: z,
+            r10f910: z,
+            r10f914: z,
+            r10f978: z,
+            mr0: z,
+            mr1: z,
+            mr3: z,
+            mr5: z,
+            mr6: z,
+            mr7: z,
+            mr8: z,
+            r10f584: z,
+            r10ecc0: z,
+            r10f160: z,
+            mode1_shadow: [z; 8],
+            mode2_shadow: [z; 8],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -976,85 +1041,6 @@ fn capture_state_into(
     }
     out.captured = true;
     Ok(())
-}
-
-#[inline(never)]
-fn read_timings(io: &mut impl RegisterIo) -> Result<[u32; 11], MclkError> {
-    let mut t = [0u32; 11];
-    let mut i = 0;
-    while i < P0_TIMINGS.len() {
-        t[i] = rd(io, P0_TIMINGS[i].0)?;
-        i += 1;
-    }
-    Ok(t)
-}
-
-/// Captures core P0 registers into a freshly constructed struct without zero-filling
-/// the whole struct (avoids LLVM emitting `memset` on kernel targets).
-#[inline(never)]
-fn capture_p0_state(
-    io: &mut impl RegisterIo,
-    disp_fb_lock: u32,
-) -> Result<SavedK2200Mclk, MclkError> {
-    let timings = read_timings(io)?;
-    Ok(SavedK2200Mclk {
-        captured: true,
-        fb_pause_acked: false,
-        disp_fb_lock,
-        arb_400: rd(io, FBPA_ARB_400)?,
-        arb_410: rd(io, FBPA_ARB_410)?,
-        arb_420: rd(io, FBPA_ARB_420)?,
-        arb_440: rd(io, FBPA_ARB_440)?,
-        arb_444: rd(io, FBPA_ARB_444)?,
-        arb_468: rd(io, FBPA_ARB_468)?,
-        dram_cfg: rd(io, DRAMPLL_CFG)?,
-        dram_coeff: rd(io, DRAMPLL_COEFF)?,
-        ref_cfg: rd(io, REFMPLL_CFG)?,
-        ref_cfg2: rd(io, REFMPLL_CFG2)?,
-        ref_mode: rd(io, REFMPLL_MODE)?,
-        ref_sync: rd(io, REFMPLL_SYNC)?,
-        ref_coeff: rd(io, REFMPLL_COEFF)?,
-        ref_ssd0: rd(io, REFMPLL_SSD0)?,
-        ref_ssd1: rd(io, REFMPLL_SSD1)?,
-        mclk_ref_src: rd(io, MCLK_REF_SRC)?,
-        mclk_div: rd(io, MCLK_DIV)?,
-        mclk_mode_sel: rd(io, MCLK_MODE_SEL)?,
-        mclk_src_sel: rd(io, MCLK_SRC_SEL)?,
-        fbpa_cfg0: rd(io, FBPA_CFG0)?,
-        fbpa_refctrl: rd(io, FBPA_REFCTRL)?,
-        timings,
-        r10f250: rd(io, FBPA_TIMING11)?,
-        r10f60c: rd(io, FBIO_CFG0)?,
-        r10f610: rd(io, FBIO_BYTE_610)?,
-        r10f614: rd(io, FBIO_BYTE_614)?,
-        r10f65c: rd(io, FBIO_SHADOW_SEL)?,
-        r10f698: rd(io, FBIO_DELAY_698)?,
-        r10f69c: rd(io, FBIO_DELAY_69C)?,
-        r10f6b8: rd(io, FBIO_DELAY_6B8)?,
-        r10f6bc: rd(io, FBIO_DELAY_6BC)?,
-        r10f800: rd(io, FBIO_SPARE_800)?,
-        r10f808: rd(io, FBIO_CFG1)?,
-        r10f824: rd(io, FBIO_CFG2)?,
-        r10f82c: rd(io, FBIO_CFG3)?,
-        r10f830: rd(io, FBIO_CFG4)?,
-        r10f870: rd(io, FBIO_CFG_870)?,
-        r100778: rd(io, LTC_CFG_778)?,
-        r10f910: rd(io, FBIO_TRAIN_910)?,
-        r10f914: rd(io, FBIO_TRAIN_914)?,
-        r10f978: rd(io, FBIO_TRAIN_978)?,
-        mr0: rd(io, FBPA_MR0)?,
-        mr1: rd(io, FBPA_MR1)?,
-        mr3: rd(io, FBPA_MR3)?,
-        mr5: rd(io, FBPA_MR5)?,
-        mr6: rd(io, FBPA_MR6)?,
-        mr7: rd(io, FBPA_MR7)?,
-        mr8: rd(io, FBPA_MR8)?,
-        r10f584: 0,
-        r10ecc0: 0,
-        r10f160: 0,
-        mode1_shadow: [0; 8],
-        mode2_shadow: [0; 8],
-    })
 }
 
 #[derive(Default)]
@@ -1847,7 +1833,9 @@ pub fn restore_gm107_k2200_mclk(
             value: cur_src,
         });
     }
-    let p0 = capture_p0_state(io, saved.disp_fb_lock)?;
+    let mut p0 = SavedK2200Mclk::empty_on_stack();
+    capture_state_into(io, &mut p0, false)?;
+    p0.disp_fb_lock = saved.disp_fb_lock;
 
     let mut progress = RestoreProgress::default();
     let arb_res = (|| -> Result<(), MclkError> {

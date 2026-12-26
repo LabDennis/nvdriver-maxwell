@@ -3015,6 +3015,14 @@ pub mod maxwell_irq {
     pub const MAXWELL_PMC_INTR_EN_0: u32 = 0x0000_0140;
     pub const MAXWELL_PMC_INTR_MSK_0: u32 = 0x0000_0640;
     pub const MAXWELL_PMC_BIT_PFIFO: u32 = 0x0000_0100;
+    pub const MAXWELL_PMC_BIT_PGRAPH: u32 = 0x0000_1000;
+    pub const MAXWELL_PGRAPH_INTR: u32 = 0x0040_0100;
+    pub const MAXWELL_PGRAPH_FIFO: u32 = 0x0040_0500;
+    pub const MAXWELL_PGRAPH_TRAPPED_ADDR: u32 = 0x0040_0704;
+    pub const MAXWELL_PGRAPH_TRAPPED_DATA_LO: u32 = 0x0040_0708;
+    pub const MAXWELL_PGRAPH_INTR_SW_METHOD: u32 = 0x0000_0010;
+    pub const MAXWELL_PGRAPH_SW_023C_REG: u32 = 0x0040_7024;
+    pub const MAXWELL_PGRAPH_SW_0238_0250_REG: u32 = 0x0041_9bf0;
     pub const MAXWELL_PFIFO_CFG0: u32 = 0x0000_2004;
     pub const MAXWELL_PFIFO_INTR_0: u32 = 0x0000_2100;
     pub const MAXWELL_PFIFO_INTR_EN_0: u32 = 0x0000_2140;
@@ -3043,6 +3051,15 @@ pub mod maxwell_irq {
             method0: u32,
             data0: u32,
         },
+        GrSwMethod {
+            addr: u32,
+            data: u32,
+        },
+        OtherPgraph {
+            intr: u32,
+            addr: u32,
+            data: u32,
+        },
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3050,6 +3067,8 @@ pub mod maxwell_irq {
         pub sw_methods: u32,
         pub other_pbdma_intr0: u32,
         pub other_pbdma_intr1: u32,
+        pub gr_sw_methods: u32,
+        pub other_pgraph_intr: u32,
         pub remaining_pmc0: u32,
     }
 
@@ -3106,73 +3125,139 @@ pub mod maxwell_irq {
     ) -> Result<MaxwellIrqServiceOutcome, NvStatus> {
         let mut outcome = MaxwellIrqServiceOutcome::default();
         for _ in 0..max_iters {
-            let fifo = io.read32(MAXWELL_PFIFO_INTR_0)?;
-            if fifo == u32::MAX || (fifo & MAXWELL_PFIFO_INTR_0_PBDMA_INTR) == 0 {
-                break;
-            }
-            let ids = io.read32(MAXWELL_PFIFO_INTR_PBDMA_ID)?;
-            if ids == u32::MAX {
-                break;
-            }
-            let mut rem = ids & pbdma_mask;
-            if rem == 0 {
-                break;
-            }
             let mut handled = false;
-            while rem != 0 {
-                let p = rem.trailing_zeros();
-                rem &= !(1u32 << p);
-                let stride = p * MAXWELL_PPBDMA_STRIDE;
-                let reg0 = MAXWELL_PPBDMA_INTR_0_BASE + stride;
-                let reg1 = MAXWELL_PPBDMA_INTR_1_BASE + stride;
-                let reg_m0 = MAXWELL_PPBDMA_METHOD0_BASE + stride;
-                let reg_d0 = MAXWELL_PPBDMA_DATA0_BASE + stride;
-                let i0 = io.read32(reg0)?;
-                let i1 = io.read32(reg1)?;
-                let valid_i0 = if i0 != u32::MAX { i0 } else { 0 };
-                let valid_i1 = if i1 != u32::MAX { i1 } else { 0 };
-                if valid_i0 == 0 && valid_i1 == 0 {
-                    continue;
-                }
-                let m0 = io.read32(reg_m0)?;
-                let d0 = io.read32(reg_d0)?;
-                let is_sw = (valid_i0 & MAXWELL_PPBDMA_INTR_0_DEVICE) != 0;
-                if is_sw {
-                    outcome.sw_methods = outcome.sw_methods.saturating_add(1);
-                    on_event(MaxwellIrqEvent::SwMethod {
-                        pbdma: p,
-                        method0: m0,
-                        data0: d0,
-                    });
-                    if m0 != u32::MAX && (m0 & MAXWELL_PPBDMA_METHOD0_VALID) != 0 {
-                        io.write32(reg_m0, m0 & !MAXWELL_PPBDMA_METHOD0_VALID)?;
+            let fifo = io.read32(MAXWELL_PFIFO_INTR_0)?;
+            if fifo != u32::MAX && (fifo & MAXWELL_PFIFO_INTR_0_PBDMA_INTR) != 0 {
+                let ids = io.read32(MAXWELL_PFIFO_INTR_PBDMA_ID)?;
+                if ids != u32::MAX {
+                    let mut rem = ids & pbdma_mask;
+                    while rem != 0 {
+                        let p = rem.trailing_zeros();
+                        rem &= !(1u32 << p);
+                        let stride = p * MAXWELL_PPBDMA_STRIDE;
+                        let reg0 = MAXWELL_PPBDMA_INTR_0_BASE + stride;
+                        let reg1 = MAXWELL_PPBDMA_INTR_1_BASE + stride;
+                        let reg_m0 = MAXWELL_PPBDMA_METHOD0_BASE + stride;
+                        let reg_d0 = MAXWELL_PPBDMA_DATA0_BASE + stride;
+                        let i0 = io.read32(reg0)?;
+                        let i1 = io.read32(reg1)?;
+                        let valid_i0 = if i0 != u32::MAX { i0 } else { 0 };
+                        let valid_i1 = if i1 != u32::MAX { i1 } else { 0 };
+                        if valid_i0 == 0 && valid_i1 == 0 {
+                            continue;
+                        }
+                        let m0 = io.read32(reg_m0)?;
+                        let d0 = io.read32(reg_d0)?;
+                        let is_sw = (valid_i0 & MAXWELL_PPBDMA_INTR_0_DEVICE) != 0;
+                        if is_sw {
+                            outcome.sw_methods = outcome.sw_methods.saturating_add(1);
+                            on_event(MaxwellIrqEvent::SwMethod {
+                                pbdma: p,
+                                method0: m0,
+                                data0: d0,
+                            });
+                            if m0 != u32::MAX && (m0 & MAXWELL_PPBDMA_METHOD0_VALID) != 0 {
+                                io.write32(reg_m0, m0 & !MAXWELL_PPBDMA_METHOD0_VALID)?;
+                            }
+                            io.write32(reg0, MAXWELL_PPBDMA_INTR_0_DEVICE)?;
+                            let _ = io.read32(reg0)?;
+                            handled = true;
+                        }
+                        let other_i0 = valid_i0 & !MAXWELL_PPBDMA_INTR_0_DEVICE;
+                        if other_i0 != 0 || valid_i1 != 0 {
+                            outcome.other_pbdma_intr0 |= other_i0;
+                            outcome.other_pbdma_intr1 |= valid_i1;
+                            on_event(MaxwellIrqEvent::OtherPbdma {
+                                pbdma: p,
+                                intr0: other_i0,
+                                intr1: valid_i1,
+                                method0: m0,
+                                data0: d0,
+                            });
+                            if !is_sw && m0 != u32::MAX && (m0 & MAXWELL_PPBDMA_METHOD0_VALID) != 0
+                            {
+                                io.write32(reg_m0, m0 & !MAXWELL_PPBDMA_METHOD0_VALID)?;
+                            }
+                            if other_i0 != 0 {
+                                io.write32(reg0, other_i0)?;
+                            }
+                            if valid_i1 != 0 {
+                                io.write32(reg1, valid_i1)?;
+                            }
+                            handled = true;
+                        }
                     }
-                    io.write32(reg0, MAXWELL_PPBDMA_INTR_0_DEVICE)?;
-                    let _ = io.read32(reg0)?;
+                }
+            }
+            let gr_intr = io.read32(MAXWELL_PGRAPH_INTR)?;
+            if gr_intr != 0 && gr_intr != u32::MAX {
+                let trap_addr = io.read32(MAXWELL_PGRAPH_TRAPPED_ADDR)?;
+                let trap_data = io.read32(MAXWELL_PGRAPH_TRAPPED_DATA_LO)?;
+                if (gr_intr & MAXWELL_PGRAPH_INTR_SW_METHOD) != 0 {
+                    outcome.gr_sw_methods = outcome.gr_sw_methods.saturating_add(1);
+                    on_event(MaxwellIrqEvent::GrSwMethod {
+                        addr: trap_addr,
+                        data: trap_data,
+                    });
+                    let method = trap_addr & 0x3ffc;
+                    let ctl = io.read32(MAXWELL_PGRAPH_FIFO)?;
+                    io.write32(MAXWELL_PGRAPH_FIFO, ctl | 0x1_0000)?;
+                    match method {
+                        0x023c => match trap_data & 3 {
+                            1 => {
+                                let v = io.read32(MAXWELL_PGRAPH_SW_023C_REG)?;
+                                io.write32(MAXWELL_PGRAPH_SW_023C_REG, v & !0x0200_0000)?;
+                            }
+                            2 => {
+                                let v = io.read32(MAXWELL_PGRAPH_SW_023C_REG)?;
+                                io.write32(MAXWELL_PGRAPH_SW_023C_REG, v | 0x0200_0000)?;
+                            }
+                            _ => {}
+                        },
+                        0x0238 => {
+                            let mut v = io.read32(MAXWELL_PGRAPH_SW_0238_0250_REG)?;
+                            if (trap_data & 2) != 0 {
+                                v |= 0x20;
+                            } else {
+                                v &= !0x20;
+                            }
+                            if (trap_data & 4) != 0 {
+                                v |= 0x400;
+                            } else {
+                                v &= !0x400;
+                            }
+                            io.write32(MAXWELL_PGRAPH_SW_0238_0250_REG, v)?;
+                        }
+                        0x0250 => {
+                            let v = io.read32(MAXWELL_PGRAPH_SW_0238_0250_REG)?;
+                            let next = if (trap_data & 1) != 0 {
+                                v | 0x1000_0000
+                            } else {
+                                v & !0x1000_0000
+                            };
+                            io.write32(MAXWELL_PGRAPH_SW_0238_0250_REG, next)?;
+                        }
+                        _ => {}
+                    }
+                    io.write32(MAXWELL_PGRAPH_INTR, MAXWELL_PGRAPH_INTR_SW_METHOD)?;
                     handled = true;
                 }
-                let other_i0 = valid_i0 & !MAXWELL_PPBDMA_INTR_0_DEVICE;
-                if other_i0 != 0 || valid_i1 != 0 {
-                    outcome.other_pbdma_intr0 |= other_i0;
-                    outcome.other_pbdma_intr1 |= valid_i1;
-                    on_event(MaxwellIrqEvent::OtherPbdma {
-                        pbdma: p,
-                        intr0: other_i0,
-                        intr1: valid_i1,
-                        method0: m0,
-                        data0: d0,
+                let other_gr = gr_intr & !MAXWELL_PGRAPH_INTR_SW_METHOD;
+                if other_gr != 0 {
+                    outcome.other_pgraph_intr |= other_gr;
+                    on_event(MaxwellIrqEvent::OtherPgraph {
+                        intr: other_gr,
+                        addr: trap_addr,
+                        data: trap_data,
                     });
-                    if !is_sw && m0 != u32::MAX && (m0 & MAXWELL_PPBDMA_METHOD0_VALID) != 0 {
-                        io.write32(reg_m0, m0 & !MAXWELL_PPBDMA_METHOD0_VALID)?;
-                    }
-                    if other_i0 != 0 {
-                        io.write32(reg0, other_i0)?;
-                    }
-                    if valid_i1 != 0 {
-                        io.write32(reg1, valid_i1)?;
-                    }
+                    io.write32(MAXWELL_PGRAPH_INTR, other_gr)?;
                     handled = true;
                 }
+                let ctl2 = io.read32(MAXWELL_PGRAPH_FIFO)?;
+                if (ctl2 & 1) == 0 {
+                    io.write32(MAXWELL_PGRAPH_FIFO, ctl2 | 1)?;
+                }
+                let _ = io.read32(MAXWELL_PGRAPH_INTR)?;
             }
             if !handled {
                 break;
@@ -6374,6 +6459,11 @@ mod tests {
         sw_queue: Vec<(u32, u32)>,
         method0: u32,
         data0: u32,
+        gr_intr: u32,
+        gr_fifo: u32,
+        gr_trap_addr: u32,
+        gr_trap_data: u32,
+        gr_sw_reg: u32,
         writes: Vec<(u32, u32)>,
         reads: Vec<u32>,
     }
@@ -6391,6 +6481,11 @@ mod tests {
                 MAXWELL_PPBDMA_DATA0_BASE => self.data0,
                 MAXWELL_PPBDMA_INTR_0_BASE => self.intr0[0],
                 MAXWELL_PPBDMA_INTR_1_BASE => self.intr1[0],
+                MAXWELL_PGRAPH_INTR => self.gr_intr,
+                MAXWELL_PGRAPH_FIFO => self.gr_fifo,
+                MAXWELL_PGRAPH_TRAPPED_ADDR => self.gr_trap_addr,
+                MAXWELL_PGRAPH_TRAPPED_DATA_LO => self.gr_trap_data,
+                MAXWELL_PGRAPH_SW_0238_0250_REG => self.gr_sw_reg,
                 o if o == MAXWELL_PPBDMA_INTR_0_BASE + MAXWELL_PPBDMA_STRIDE => self.intr0[1],
                 o if o == MAXWELL_PPBDMA_INTR_1_BASE + MAXWELL_PPBDMA_STRIDE => self.intr1[1],
                 o if o >= MAXWELL_PPBDMA_INTR_0_BASE + 2 * MAXWELL_PPBDMA_STRIDE => {
@@ -6408,6 +6503,14 @@ mod tests {
                 MAXWELL_PMC_INTR_EN_0 => self.en0 = value,
                 MAXWELL_XVE_EOI => {}
                 MAXWELL_PPBDMA_METHOD0_BASE => self.method0 = value,
+                MAXWELL_PGRAPH_FIFO => self.gr_fifo = value,
+                MAXWELL_PGRAPH_SW_0238_0250_REG => self.gr_sw_reg = value,
+                MAXWELL_PGRAPH_INTR => {
+                    self.gr_intr &= !value;
+                    if self.gr_intr == 0 {
+                        self.pmc0 &= !MAXWELL_PMC_BIT_PGRAPH;
+                    }
+                }
                 MAXWELL_PPBDMA_INTR_0_BASE => {
                     self.intr0[0] &= !value;
                     if value & MAXWELL_PPBDMA_INTR_0_DEVICE != 0 && !self.sw_queue.is_empty() {
@@ -6463,6 +6566,11 @@ mod tests {
             sw_queue: Vec::new(),
             method0: 0,
             data0: 0,
+            gr_intr: 0,
+            gr_fifo: 0,
+            gr_trap_addr: 0,
+            gr_trap_data: 0,
+            gr_sw_reg: 0,
             writes: Vec::new(),
             reads: Vec::new(),
         };
@@ -6520,6 +6628,42 @@ mod tests {
             ]
         );
         assert_eq!(io.method0 & MAXWELL_PPBDMA_METHOD0_VALID, 0);
+
+        // Drain PGRAPH SW method 0x1528 (data 0) and 0x0250 (data 1).
+        io.writes.clear();
+        io.pmc0 = MAXWELL_PMC_BIT_PGRAPH;
+        io.gr_intr = MAXWELL_PGRAPH_INTR_SW_METHOD;
+        io.gr_fifo = 0;
+        io.gr_trap_addr = 0x1528;
+        io.gr_trap_data = 0;
+        let mut gr_seen = Vec::new();
+        let out_gr = maxwell_irq_drain_pbdma(&mut io, 0x3, 64, |ev| gr_seen.push(ev)).unwrap();
+        assert_eq!(out_gr.gr_sw_methods, 1);
+        assert_eq!(out_gr.other_pgraph_intr, 0);
+        assert_eq!(out_gr.remaining_pmc0, 0);
+        assert_eq!(io.gr_fifo, 0x1_0001);
+        assert_eq!(
+            gr_seen,
+            vec![MaxwellIrqEvent::GrSwMethod {
+                addr: 0x1528,
+                data: 0,
+            }]
+        );
+        assert!(io.writes.contains(&(MAXWELL_PGRAPH_FIFO, 0x1_0000)));
+        assert!(io
+            .writes
+            .contains(&(MAXWELL_PGRAPH_INTR, MAXWELL_PGRAPH_INTR_SW_METHOD)));
+        assert!(io.writes.contains(&(MAXWELL_PGRAPH_FIFO, 0x1_0001)));
+
+        io.pmc0 = MAXWELL_PMC_BIT_PGRAPH;
+        io.gr_intr = MAXWELL_PGRAPH_INTR_SW_METHOD;
+        io.gr_fifo = 0;
+        io.gr_trap_addr = 0x0250;
+        io.gr_trap_data = 1;
+        let out_gr2 = maxwell_irq_drain_pbdma(&mut io, 0x3, 64, |_| {}).unwrap();
+        assert_eq!(out_gr2.gr_sw_methods, 1);
+        assert_eq!(out_gr2.remaining_pmc0, 0);
+        assert_eq!(io.gr_sw_reg, 0x1000_0000);
 
         // Storm-breaker: unrelated PMC bit remains asserted.
         io.pmc0 = 0x0000_1000;

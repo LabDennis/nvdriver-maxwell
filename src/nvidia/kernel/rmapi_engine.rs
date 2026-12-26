@@ -1039,6 +1039,7 @@ struct MaxwellIrqContext {
     armed: AtomicBool,
     stuck: AtomicBool,
     sw_logged: AtomicU32,
+    gr_sw_logged: AtomicU32,
     err_logged: AtomicU32,
 }
 
@@ -1051,6 +1052,7 @@ impl MaxwellIrqContext {
             armed: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
             sw_logged: AtomicU32::new(0),
+            gr_sw_logged: AtomicU32::new(0),
             err_logged: AtomicU32::new(0),
         }
     }
@@ -1151,6 +1153,17 @@ unsafe extern "C" fn maxwell_irq_thread_cb(ctx: *mut c_void, _vector: u32) {
                         if intr1 != 0 {
                             nv_rs_bringup_note(pci, 0x4c47_008a, intr1);
                         }
+                    }
+                }
+                legacy_hal::maxwell_irq::MaxwellIrqEvent::GrSwMethod { addr, data } => {
+                    if mctx.gr_sw_logged.fetch_add(1, Ordering::Relaxed) < 8 {
+                        nv_rs_bringup_note(pci, 0x4c47_008b, addr);
+                        nv_rs_bringup_note(pci, 0x4c47_008c, data);
+                    }
+                }
+                legacy_hal::maxwell_irq::MaxwellIrqEvent::OtherPgraph { intr, .. } => {
+                    if mctx.err_logged.fetch_add(1, Ordering::Relaxed) < 4 {
+                        nv_rs_bringup_note(pci, 0x4c47_008d, intr);
                     }
                 }
             },
@@ -10965,7 +10978,8 @@ impl LiveEngine {
         {
             use legacy_hal::maxwell_irq::{
                 maxwell_pbdma_mask, MAXWELL_PFIFO_CFG0, MAXWELL_PFIFO_INTR_0_PBDMA_INTR,
-                MAXWELL_PFIFO_INTR_EN_0, MAXWELL_PMC_BIT_PFIFO, MAXWELL_PMC_INTR_MSK_0,
+                MAXWELL_PFIFO_INTR_EN_0, MAXWELL_PMC_BIT_PFIFO, MAXWELL_PMC_BIT_PGRAPH,
+                MAXWELL_PMC_INTR_MSK_0,
             };
             if !chip.is_maxwell()
                 || !self.active
@@ -10997,7 +11011,10 @@ impl LiveEngine {
             }
             self.maxwell_saved_pmc_msk0 = saved_msk0;
             self.maxwell_saved_pfifo_en = saved_en;
-            self.wr32(u64::from(MAXWELL_PMC_INTR_MSK_0), MAXWELL_PMC_BIT_PFIFO);
+            self.wr32(
+                u64::from(MAXWELL_PMC_INTR_MSK_0),
+                MAXWELL_PMC_BIT_PFIFO | MAXWELL_PMC_BIT_PGRAPH,
+            );
             self.wr32(
                 u64::from(MAXWELL_PFIFO_INTR_EN_0),
                 saved_en | MAXWELL_PFIFO_INTR_0_PBDMA_INTR,
@@ -11006,6 +11023,7 @@ impl LiveEngine {
             mctx.armed.store(false, Ordering::Release);
             mctx.stuck.store(false, Ordering::Release);
             mctx.sw_logged.store(0, Ordering::Release);
+            mctx.gr_sw_logged.store(0, Ordering::Release);
             mctx.err_logged.store(0, Ordering::Release);
             mctx.pci.store(self.pci, Ordering::Release);
             let ctx_ptr = (mctx as *const MaxwellIrqContext)

@@ -4283,6 +4283,16 @@ fn copy_uuid16(dst: &mut [u8; 16], src: &[u8; 16]) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn sanitize_pci_dsn(raw: u64) -> u64 {
+    if (raw as u32) == u32::MAX || ((raw >> 32) as u32) == u32::MAX {
+        0
+    } else {
+        raw
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn read_gm107_die_identity(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
@@ -4298,8 +4308,7 @@ fn read_gm107_die_identity(
         return Err(-5);
     }
     // SAFETY: `pci` is the live PCI device token for this open GPU lease.
-    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
-    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
+    let dsn = sanitize_pci_dsn(unsafe { nv_rs_pci_dsn(pci) });
     let silicon_uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| {
         u32::try_from(off).ok().and_then(|o| guard.read(o).ok())
     })
@@ -4327,18 +4336,22 @@ fn gm107_die_matches(stored: &Gm107DieIdentity, current: &Gm107DieIdentity) -> b
     {
         return false;
     }
-    if !gm107_die_has_unique_id(stored) {
-        return false;
-    }
-    if !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &[0u8; 16])
+    let stored_has_uuid = !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &[0u8; 16]);
+    let current_has_uuid = !nv_rs_core::le::idx::eq(&current.silicon_uuid, &[0u8; 16]);
+    if stored_has_uuid
+        && current_has_uuid
         && !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &current.silicon_uuid)
     {
         return false;
     }
-    if stored.dsn != 0 && stored.dsn != current.dsn {
+    if stored.dsn != 0 && current.dsn != 0 && stored.dsn != current.dsn {
         return false;
     }
-    true
+    let uuid_match = stored_has_uuid
+        && current_has_uuid
+        && nv_rs_core::le::idx::eq(&stored.silicon_uuid, &current.silicon_uuid);
+    let dsn_match = stored.dsn != 0 && stored.dsn == current.dsn;
+    uuid_match || dsn_match
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4485,8 +4498,7 @@ fn gm107_fan_has_pending_candidate(
         return true;
     };
     // SAFETY: `pci` is the live PCI device token for this open GPU lease.
-    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
-    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
+    let dsn = sanitize_pci_dsn(unsafe { nv_rs_pci_dsn(pci) });
     let _lock = Gm107FanLockGuard::lock();
     // SAFETY: `GM107_FAN_LOCK` prevents concurrent mutation while inspecting `GM107_FAN_RECOVERY`.
     let slots = unsafe { &*GM107_FAN_RECOVERY.0.get() };
@@ -4669,13 +4681,9 @@ fn init_gm107_fan(
     };
     let slot_idx = match slot_idx {
         Ok(idx) => idx,
-        Err(-28) => {
+        Err(_) => {
             gm107_fan_module_put();
             return Ok(None);
-        }
-        Err(err) => {
-            gm107_fan_module_put();
-            return Err(err);
         }
     };
     let Some(saved) =
@@ -4945,8 +4953,7 @@ fn gm107_cg_has_pending_candidate(
         return true;
     };
     // SAFETY: `pci` is the live PCI device token for this open GPU lease.
-    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
-    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
+    let dsn = sanitize_pci_dsn(unsafe { nv_rs_pci_dsn(pci) });
     let _lock = Gm107CgLockGuard::lock();
     // SAFETY: `GM107_CG_LOCK` prevents concurrent mutation while inspecting `GM107_CG_RECOVERY`.
     let slots = unsafe { &*GM107_CG_RECOVERY.0.get() };
@@ -5135,13 +5142,9 @@ fn apply_gm107_cg(
     };
     let slot_idx = match slot_idx {
         Ok(idx) => idx,
-        Err(-28) => {
+        Err(_) => {
             gm107_cg_module_put();
             return Ok(None);
-        }
-        Err(err) => {
-            gm107_cg_module_put();
-            return Err(err);
         }
     };
     let mut guard = match unsafe { lease.lock_register_io() } {
@@ -5340,8 +5343,7 @@ fn gm107_gddr5_has_pending_candidate(
         return true;
     };
     // SAFETY: `pci` is the live PCI device token for this open GPU lease.
-    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
-    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
+    let dsn = sanitize_pci_dsn(unsafe { nv_rs_pci_dsn(pci) });
     let _lock = Gm107Gddr5LockGuard::lock();
     // SAFETY: `GM107_GDDR5_LOCK` prevents concurrent mutation while inspecting `GM107_GDDR5_RECOVERY`.
     let slots = unsafe { &*GM107_GDDR5_RECOVERY.0.get() };
@@ -5516,13 +5518,9 @@ fn apply_gm107_gddr5_timings(
     };
     let slot_idx = match slot_idx {
         Ok(idx) => idx,
-        Err(-28) => {
+        Err(_) => {
             gm107_gddr5_module_put();
             return Ok(None);
-        }
-        Err(err) => {
-            gm107_gddr5_module_put();
-            return Err(err);
         }
     };
     let res = g5::apply_gm107_gddr5(&mut guard, pci_device, subsys, profile);
@@ -5731,34 +5729,28 @@ unsafe fn run_legacy_runtime_park_session(
                                 }
                             }
                             if k2200_gov.enabled {
-                                // SAFETY: `lease` keeps `pci` live and BAR0 mapped across runtime park.
-                                unsafe {
-                                    gm107_k2200_tick(
-                                        lease,
-                                        pci,
-                                        k2200_gov,
-                                        saved_k2200_clock,
-                                        saved_k2200_mclk,
-                                        saved_k2200_mclk_active,
-                                    );
-                                }
+                                gm107_k2200_tick(
+                                    lease,
+                                    pci,
+                                    k2200_gov,
+                                    saved_k2200_clock,
+                                    saved_k2200_mclk,
+                                    saved_k2200_mclk_active,
+                                );
                             }
                         }
                         // SAFETY: `pci` is the live PCI device token for this parked runtime session.
                         3 => unsafe { nv_rs_runtime_hshub_complete(pci, -95) },
                         4 => {
                             if k2200_gov.enabled {
-                                // SAFETY: `lease` keeps `pci` live and BAR0 mapped across runtime park.
-                                unsafe {
-                                    gm107_k2200_wake_if_idle(
-                                        lease,
-                                        pci,
-                                        k2200_gov,
-                                        saved_k2200_clock,
-                                        saved_k2200_mclk,
-                                        saved_k2200_mclk_active,
-                                    );
-                                }
+                                gm107_k2200_wake_if_idle(
+                                    lease,
+                                    pci,
+                                    k2200_gov,
+                                    saved_k2200_clock,
+                                    saved_k2200_mclk,
+                                    saved_k2200_mclk_active,
+                                );
                             }
                             // SAFETY: `pci` is the live PCI device token for this parked runtime session.
                             unsafe { nv_rs_runtime_wake_complete(pci) };

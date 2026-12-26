@@ -6098,7 +6098,7 @@ unsafe fn run_legacy_runtime_park_session(
                 park_err = Some(err);
             } else {
                 #[cfg(not(nv_rs_edu_guest))]
-                let maxwell_idle_saved = if profile.id.is_maxwell() {
+                let mut maxwell_idle_saved = if profile.id.is_maxwell() {
                     init_maxwell_idle_counters(lease)
                 } else {
                     None
@@ -6131,8 +6131,10 @@ unsafe fn run_legacy_runtime_park_session(
                                 tick_gm107_fan(pci, lease, saved);
                             }
                             #[cfg(not(nv_rs_edu_guest))]
-                            let (hw_util, hw_gr_busy) = if maxwell_idle_saved.is_some() {
-                                match sample_maxwell_idle_counters(lease) {
+                            let (hw_util, hw_gr_busy) = if let Some(saved) =
+                                maxwell_idle_saved.as_mut()
+                            {
+                                match sample_maxwell_idle_counters(lease, saved) {
                                     Some((sample, video)) => (
                                         Some(nv_rs_core::gpu::pmu_pmgr::HwUtil {
                                             gpu_pct: sample.gpu_pct,
@@ -6210,7 +6212,9 @@ unsafe fn run_legacy_runtime_park_session(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(saved) = maxwell_idle_saved.as_ref() {
-                    restore_maxwell_idle_counters(lease, saved);
+                    if let Err(err) = restore_maxwell_idle_counters(lease, saved) {
+                        park_err = park_err.or(Some(err));
+                    }
                 }
             }
             #[cfg(not(nv_rs_edu_guest))]
@@ -8099,6 +8103,7 @@ fn gm107_k2200_wake_if_idle(
     }
 }
 
+/// Configures Maxwell hardware PMU idle counters `0..5` under the runtime park lease.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn init_maxwell_idle_counters(
@@ -8109,28 +8114,34 @@ fn init_maxwell_idle_counters(
     nv_rs_core::gpu::pmu_pmgr::init_maxwell_hw_idle_counters(&mut McRegisters(&mut g))
 }
 
+/// Samples Maxwell hardware PMU idle counters `0..5` and resets them for the next window.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn sample_maxwell_idle_counters(
     lease: &GpuLease,
+    saved: &mut nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters,
 ) -> Option<(
     nv_rs_core::gpu::pmu_pmgr::HwIdleSample,
     nv_rs_core::gpu::pmu_pmgr::VideoUtil,
 )> {
     // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
     let mut g = unsafe { lease.lock_register_io() }.ok()?;
-    nv_rs_core::gpu::pmu_pmgr::sample_maxwell_hw_idle_counters(&mut McRegisters(&mut g))
+    nv_rs_core::gpu::pmu_pmgr::sample_maxwell_hw_idle_counters(&mut McRegisters(&mut g), saved)
 }
 
+/// Restores the Maxwell PMU idle counter masks and modes captured at park entry.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn restore_maxwell_idle_counters(
     lease: &GpuLease,
     saved: &nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters,
-) {
+) -> Result<(), i32> {
     // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
-    if let Ok(mut g) = unsafe { lease.lock_register_io() } {
-        nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(&mut McRegisters(&mut g), saved);
+    let mut g = unsafe { lease.lock_register_io() }?;
+    if nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(&mut McRegisters(&mut g), saved) {
+        Ok(())
+    } else {
+        Err(-5)
     }
 }
 

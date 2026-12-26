@@ -14228,22 +14228,10 @@ impl LiveEnginePool {
                 for peer_id in 0..8usize {
                     let slot = eng.p2p_peers[peer_id];
                     if slot.remote_gpu_id == gpu_id && slot.is_direct_bar1 {
-                        // Revoke inbound direct-BAR1 routes pointing at the retiring GPU:
-                        // unmap immediately only if the surviving engine has confirmed
-                        // quiescence (otherwise mark refcount=0 so lookup refuses it while
-                        // preserving DMA metadata for deferred `deactivate()` cleanup).
-                        if !eng.pt_quiescence_unconfirmed() && !eng.pci.is_null() {
-                            if slot.peer_bar1_dma != 0 {
-                                pci_unmap_peer_bar1(
-                                    eng.pci,
-                                    slot.peer_bar1_dma,
-                                    slot.peer_bar1_size,
-                                );
-                            }
-                            eng.p2p_peers[peer_id] = P2pPeerSlot::empty();
-                        } else {
-                            eng.p2p_peers[peer_id].refcount = 0;
-                        }
+                        // Mark the inbound direct-BAR1 route unavailable so new lookups
+                        // refuse it, but retain the DMA mapping until this surviving engine
+                        // itself retires and confirms quiescence.
+                        eng.p2p_peers[peer_id].refcount = 0;
                     }
                 }
             }
@@ -17091,7 +17079,9 @@ impl Engine for LiveEnginePool {
             if gpu == 0 || phys_gpu == 0 || gpu == phys_gpu {
                 return false;
             }
-            if !unsafe { crate::rmapi_node::pcie_p2p_allowed(gpu, phys_gpu) } {
+            if !(unsafe { crate::rmapi_node::pcie_direct_bar1_allowed(gpu, phys_gpu) }
+                || unsafe { crate::rmapi_node::pcie_p2p_allowed(gpu, phys_gpu) })
+            {
                 return false;
             }
             (unsafe { crate::rmapi_node::direct_bar1_p2p_requested() })

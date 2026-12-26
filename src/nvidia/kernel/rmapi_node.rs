@@ -8169,6 +8169,21 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     .classes
                     .memory
                     .set_bar1_mappable_end(gpu_id, maxwell_bar1_bytes);
+                let peer_max = if (&*node).gpus.sli_over_pcie
+                    || ((&*node).gpus.force_p2p
+                        & nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT)
+                        != 0
+                {
+                    maxwell_bar1_bytes
+                        .saturating_sub(nv_rs_core::rmapi::memory::BAR1_PEER_SMALL_RESERVE)
+                        .min(128 << 20)
+                } else {
+                    0
+                };
+                (&mut *node)
+                    .classes
+                    .memory
+                    .set_bar1_peer_window_max(gpu_id, peer_max);
             }
             if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
                 activate_live_fan_slot_locked(facts, gpu_id);
@@ -16621,6 +16636,27 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
     }
 }
 
+/// Recomputes `bar1_peer_window_max` for all GPUs with a static BAR1 window after a
+/// `force_p2p` or `sli_over_pcie` change so module-parameter ordering never affects placement.
+#[inline(never)]
+fn refresh_bar1_peer_windows(node: &mut Node) {
+    let enabled = node.gpus.sli_over_pcie
+        || (node.gpus.force_p2p & nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT) != 0;
+    let count = node.classes.memory.bar1_mappable_entries().len();
+    for i in 0..count {
+        let (gpu_id, end, _) = node.classes.memory.bar1_mappable_entries()[i];
+        let peer_max = if enabled && end != 0 {
+            end.saturating_sub(nv_rs_core::rmapi::memory::BAR1_PEER_SMALL_RESERVE)
+                .min(128 << 20)
+        } else {
+            0
+        };
+        node.classes
+            .memory
+            .set_bar1_peer_window_max(gpu_id, peer_max);
+    }
+}
+
 /// Sets the PCIe P2P override bitmask (`force_p2p` module param; default `0x11`,
 /// `0x211` enables PCIe P2P Atomics).
 ///
@@ -16633,6 +16669,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
             return EINVAL;
         }
         (&mut *node).gpus.force_p2p = force_p2p;
+        refresh_bar1_peer_windows(&mut *node);
         0
     }
 }
@@ -16648,6 +16685,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_sli_over_pcie(node: *mut Node, enable: 
             return EINVAL;
         }
         (&mut *node).gpus.sli_over_pcie = enable;
+        refresh_bar1_peer_windows(&mut *node);
         0
     }
 }

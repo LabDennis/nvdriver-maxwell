@@ -1892,6 +1892,7 @@ pub fn video(
         false,
         PageGeometry::V2_DEFAULT,
         0,
+        0,
     );
     if result.is_ok() {
         params.write(block);
@@ -1943,6 +1944,7 @@ pub fn video_sorted_for_geom(
         turing_plus,
         geom,
         0,
+        0,
     );
     if result.is_ok() {
         params.write(block);
@@ -1962,8 +1964,17 @@ pub fn gtt_request(
     if !params.gtt_eligible(turing_plus) {
         return Err(status::NO_MEMORY);
     }
-    let grant =
-        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom, 0)?;
+    let grant = video_request::<DefaultAlloc>(
+        &mut params,
+        region,
+        None,
+        None,
+        None,
+        turing_plus,
+        geom,
+        0,
+        0,
+    )?;
     // The spilled pages are mapped GPU-uncached: GPU_CACHEABLE (attr2 3:2) answers NO.
     params.attr2 = params.attr2 & !(3 << 2) | 2 << 2;
     params.write(block);
@@ -1996,6 +2007,11 @@ impl Params {
 /// USERDs and other RAM objects it CPU-maps through `RM_MAP_MEMORY` are a few MiB; larger
 /// buffers are placed above the window first so they do not consume its limited VA.
 pub const BAR1_MAPPABLE_SMALL_MAX: u64 = 16 << 20;
+
+/// Space reserved near the bottom of the static BAR1 identity window for small CPU-mapped
+/// allocations when direct BAR1 P2P prefers placing medium/large peer allocations inside the
+/// upper portion of the window (see [`Table::set_bar1_peer_window_max`]).
+pub const BAR1_PEER_SMALL_RESERVE: u64 = 32 << 20;
 
 /// First/last fit of `bytes` (aligned to `align`) inside the inclusive `[first, last]`.
 fn place_contig(
@@ -2077,6 +2093,7 @@ fn video_request<A: RmAlloc>(
     turing_plus: bool,
     geom: PageGeometry,
     mappable_end: u64,
+    peer_window_max: u64,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -2183,12 +2200,21 @@ fn video_request<A: RmAlloc>(
     } else {
         (last, first)
     };
+    let peer_prefer = split_window
+        && bytes > BAR1_MAPPABLE_SMALL_MAX
+        && peer_window_max > BAR1_MAPPABLE_SMALL_MAX
+        && bytes <= peer_window_max;
+    let peer_lo = first.saturating_add(BAR1_PEER_SMALL_RESERVE).min(win_last);
     let placed = if !want_contig || first > last {
         None
     } else if !split_window {
         place_contig(first, last, bytes, align, reverse, sorted_used, used)
     } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
         place_contig(first, win_last, bytes, align, reverse, sorted_used, used)
+            .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
+    } else if peer_prefer {
+        place_contig(peer_lo, win_last, bytes, align, true, sorted_used, used)
+            .or_else(|| place_contig(upper_first, last, bytes, align, reverse, sorted_used, used))
             .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     } else {
         place_contig(upper_first, last, bytes, align, reverse, sorted_used, used)
@@ -2223,6 +2249,18 @@ fn video_request<A: RmAlloc>(
                 place(first, last)
             } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
                 place(first, win_last).or_else(|| place(first, last))
+            } else if peer_prefer {
+                place_single_span(
+                    peer_lo,
+                    win_last,
+                    bytes,
+                    frame_page,
+                    true,
+                    sorted_used,
+                    used,
+                )
+                .or_else(|| place(upper_first, last))
+                .or_else(|| place(first, last))
             } else {
                 place(upper_first, last).or_else(|| place(first, last))
             }
@@ -4012,9 +4050,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// every placement on that gpu, Clean or Fallback, until the next load replaces them.
     bar1_pins: DynVec<Extent, A>,
     bar1_pins_gpu: u32,
-    /// Per-GPU exclusive end of the static 1:1 BAR1 identity window when it is smaller than
-    /// the client video heap (0: no restriction). See [`Table::set_bar1_mappable_end`].
-    bar1_mappable: DynVec<(u32, u64), A>,
+    /// Per-GPU `(gpu, mappable_end, peer_window_max)` for the static 1:1 BAR1 identity window
+    /// when it is smaller than the client video heap (0: no restriction / disabled).
+    /// See [`Table::set_bar1_mappable_end`] and [`Table::set_bar1_peer_window_max`].
+    bar1_mappable: DynVec<(u32, u64, u64), A>,
     /// nvidia_rs: the last handle [`Table::pin_object`] gave (low 28 bits).
     next_pin: u32,
     #[cfg(test)]
@@ -5347,21 +5386,41 @@ impl<A: RmAlloc> Table<A> {
         for entry in self.bar1_mappable.iter_mut() {
             if entry.0 == gpu {
                 entry.1 = end;
+                if end == 0 {
+                    entry.2 = 0;
+                }
                 return;
             }
         }
         if end != 0 {
             // Allocation failure only drops the placement preference; placement still works.
-            let _ = self.bar1_mappable.try_push((gpu, end));
+            let _ = self.bar1_mappable.try_push((gpu, end, 0));
         }
     }
 
+    /// Sets the maximum allocation size placed preferentially inside the upper portion of
+    /// `gpu`'s static BAR1 identity window (above [`BAR1_PEER_SMALL_RESERVE`]) so direct
+    /// BAR1 P2P mappings succeed for larger allocations (`0`: disabled, stock placement).
+    pub fn set_bar1_peer_window_max(&mut self, gpu: u32, max_bytes: u64) {
+        for entry in self.bar1_mappable.iter_mut() {
+            if entry.0 == gpu {
+                entry.2 = max_bytes;
+                return;
+            }
+        }
+    }
+
+    /// Returns all `(gpu, mappable_end)` entries currently registered for static BAR1 placement.
+    pub fn bar1_mappable_entries(&self) -> &[(u32, u64, u64)] {
+        self.bar1_mappable.as_slice()
+    }
+
     #[inline]
-    fn bar1_mappable_end(&self, gpu: u32) -> u64 {
+    fn bar1_mappable_limits(&self, gpu: u32) -> (u64, u64) {
         self.bar1_mappable
             .iter()
             .find(|entry| entry.0 == gpu)
-            .map_or(0, |entry| entry.1)
+            .map_or((0, 0), |entry| (entry.1, entry.2))
     }
 
     /// Allocates a video-memory extent or scatter chain using the architecture's PTE kinds.
@@ -5389,7 +5448,7 @@ impl<A: RmAlloc> Table<A> {
         self.ensure_video_cache(gpu)?;
         let merged = self.rebuild_scrub_occupied(gpu)?;
         let mut params = Params::read(block);
-        let mappable_end = self.bar1_mappable_end(gpu);
+        let (mappable_end, peer_window_max) = self.bar1_mappable_limits(gpu);
         let result = if merged {
             video_request(
                 &mut params,
@@ -5400,6 +5459,7 @@ impl<A: RmAlloc> Table<A> {
                 turing_plus,
                 geom,
                 mappable_end,
+                peer_window_max,
             )
         } else {
             video_request(
@@ -5411,6 +5471,7 @@ impl<A: RmAlloc> Table<A> {
                 turing_plus,
                 geom,
                 mappable_end,
+                peer_window_max,
             )
         };
         if result.is_ok() {
@@ -10481,6 +10542,90 @@ mod tests {
             .video_alloc_for_arch(5, &mut block, &region, true)
             .unwrap();
         assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+    }
+
+    #[test]
+    fn bar1_peer_window_places_medium_allocs_inside_upper_window_and_reserves_low_space() {
+        let region = VideoRegion {
+            base: 0x0090_0000,
+            last: 0x5ec3_ffff,
+        };
+        let window_end = 0x0fc0_0000; // 252 MiB static BAR1 window (K2200)
+        let mut next_h = 0x100u32;
+        let mut insert = |table: &mut Table, g: &Video| {
+            next_h += 1;
+            table
+                .insert(Object {
+                    client: 0xc1d0_0001,
+                    handle: next_h,
+                    gpu: 5,
+                    size: g.size,
+                    backing: Backing::Video {
+                        offset: g.offset,
+                        bytes: g.size,
+                        page: g.page,
+                        pte_kind: 0,
+                        scatter_id: g.scatter_id,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+        };
+        let req = |bytes: u64, attr: u32| {
+            let mut b = [0u8; PARAMS];
+            put(&mut b, 0, 0xc1d0_0001);
+            put(&mut b, 8, 0x1_c101);
+            put(&mut b, 24, attr);
+            put_quad(&mut b, 64, bytes);
+            put_quad(&mut b, 72, 0x20_0000);
+            b
+        };
+
+        // Default (peer_window_max == 0): 64 MiB goes above 252 MiB.
+        let mut t_default: Table = Table::new();
+        t_default.set_bar1_mappable_end(5, window_end);
+        let mut b64 = req(0x400_0000, 0x1800_0000);
+        let g = t_default
+            .video_alloc_for_arch(5, &mut b64, &region, false)
+            .unwrap();
+        assert_eq!(g.offset, window_end);
+
+        // With peer_window_max = 128 MiB: 64 MiB contig & non-contig land inside
+        // [base + 32 MiB, 252 MiB), 4 MiB lands at base, and 160 MiB still goes >= 252 MiB.
+        let mut t_peer: Table = Table::new();
+        t_peer.set_bar1_mappable_end(5, window_end);
+        t_peer.set_bar1_peer_window_max(5, 128 << 20);
+        let reserve_end = region.base + BAR1_PEER_SMALL_RESERVE;
+
+        let mut b64_c = req(0x400_0000, 0x1000_0000); // CONTIGUOUS (physicality 2)
+        let g1 = t_peer
+            .video_alloc_for_arch(5, &mut b64_c, &region, false)
+            .unwrap();
+        assert!(g1.offset >= reserve_end && g1.offset + g1.size <= window_end);
+        insert(&mut t_peer, &g1);
+
+        let mut b64_nc = req(0x400_0000, 0x0800_0000); // NONCONTIGUOUS (physicality 1, cuMemAlloc_v2)
+        let g2 = t_peer
+            .video_alloc_for_arch(5, &mut b64_nc, &region, false)
+            .unwrap();
+        assert!(g2.offset >= reserve_end && g2.offset + g2.size <= window_end);
+        assert_eq!(g2.scatter_id, 0);
+        insert(&mut t_peer, &g2);
+
+        let mut b4 = req(0x0040_0000, 0x1800_0000);
+        let g_small = t_peer
+            .video_alloc_for_arch(5, &mut b4, &region, false)
+            .unwrap();
+        assert!(g_small.offset >= region.base && g_small.offset + g_small.size <= reserve_end);
+        insert(&mut t_peer, &g_small);
+
+        let mut b160 = req(160 << 20, 0x1800_0000);
+        let g_big = t_peer
+            .video_alloc_for_arch(5, &mut b160, &region, false)
+            .unwrap();
+        assert!(g_big.offset >= window_end);
     }
 
     #[test]

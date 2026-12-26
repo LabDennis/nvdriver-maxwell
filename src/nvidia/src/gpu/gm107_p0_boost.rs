@@ -643,7 +643,7 @@ pub const K2200_PCI_DEVICE: u16 = 0x13ba;
 pub const K2200_SUBSYSTEM_ID: u32 = 0x1097_10de;
 /// Quadro K2200 VBIOS `82.07.A4.00.01` `VOLT v50` PWM period = 96:
 /// `V(duty) = 600.0 mV + duty * 6.25 mV`.
-const K2200_MIN_ENTRY_DUTY: u32 = 0x38; // 950.0 mV
+const K2200_MIN_ENTRY_DUTY: u32 = 0x34; // 925.0 mV (admits high-ASIC K2200s observed down to 0x36 / 937.5 mV)
 /// Stock Quadro K2200 P0 operating point:
 /// - `[O]` Observed on physical Quadro K2200 (`10de:13ba`, `10de:1097`), VBIOS `82.07.A4.00.01`
 /// - `[O]` GPC `N = 44` (`~1126.4 MHz`, stock boost `1124 MHz`), PWM duty `0x55` (`1131.2 mV`),

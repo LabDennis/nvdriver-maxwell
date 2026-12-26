@@ -117,7 +117,6 @@ pub const K2200_PCI_DEVICE: u16 = 0x13ba;
 /// `(subsystem_device << 16) | subsystem_vendor`.
 pub const K2200_SUBSYSTEM_ID: u32 = 0x1097_10de;
 const GM107_BOOT0_CHIP: u32 = 0x117;
-const K2200_RAMCFG_STRAP: u32 = 4;
 
 const REF_N1_MIN: u8 = 54;
 const REF_N1_MAX: u8 = 58;
@@ -181,8 +180,8 @@ static IDX_TYPE04: [u8; 95] = [
 /// K2200 VBIOS `M0209[3]` (types 0x06..=0x09) 6-entry repeating nibble pattern.
 static RAW_6: [u8; 6] = [0, 15, 15, 0, 15, 0];
 
-/// K2200 P0 FBPA timing registers (`timing[5]`), verified against live P0 capture.
-static P0_TIMINGS: [(u32, u32); 11] = [
+/// K2200 P0 FBPA timing registers for `ramcfg=4` (`timing[5]`), verified against live P0 capture.
+static P0_TIMINGS_STRAP4: [(u32, u32); 11] = [
     (FBPA_CONFIG10, 0x0d0a_44d4),
     (FBPA_TIMING0, 0x144a_7e37),
     (FBPA_TIMING1, 0x24f5_0292),
@@ -195,6 +194,77 @@ static P0_TIMINGS: [(u32, u32); 11] = [
     (FBPA_TIMING8, 0x0d07_3400),
     (FBPA_TIMING9, 0x0000_0007),
 ];
+
+/// K2200 P0 FBPA timing registers for `ramcfg=6` (Samsung GDDR5), verified against live Stock 580 P0 capture.
+static P0_TIMINGS_STRAP6: [(u32, u32); 11] = [
+    (FBPA_CONFIG10, 0x0b1a_44af),
+    (FBPA_TIMING0, 0x1150_7337),
+    (FBPA_TIMING1, 0x20d5_0293),
+    (FBPA_TIMING2, 0x8c12_0700),
+    (FBPA_TIMING3, 0x2200_2dee),
+    (FBPA_TIMING4, 0x4362_801a),
+    (FBPA_TIMING5, 0xa6f2_70e2),
+    (FBPA_TIMING6, 0x0000_860f),
+    (FBPA_TIMING7, 0x0034_bc00),
+    (FBPA_TIMING8, 0x100d_3400),
+    (FBPA_TIMING9, 0x0000_0007),
+];
+
+/// K2200 P0 FBPA timing registers for `ramcfg=7`, verified against live Stock 580 P0 capture.
+static P0_TIMINGS_STRAP7: [(u32, u32); 11] = [
+    (FBPA_CONFIG10, 0x0d0a_44d4),
+    (FBPA_TIMING0, 0x144c_7e35),
+    (FBPA_TIMING1, 0x20f5_0212),
+    (FBPA_TIMING2, 0x8c13_0900),
+    (FBPA_TIMING3, 0x2200_3ff1),
+    (FBPA_TIMING4, 0x4363_001a),
+    (FBPA_TIMING5, 0xa6f2_70c2),
+    (FBPA_TIMING6, 0x0000_860f),
+    (FBPA_TIMING7, 0x0034_bc00),
+    (FBPA_TIMING8, 0x0f07_3400),
+    (FBPA_TIMING9, 0x0000_0007),
+];
+
+/// Register address list (shared across all K2200 GDDR5 straps).
+static P0_TIMINGS: [(u32, u32); 11] = P0_TIMINGS_STRAP4;
+
+#[derive(Clone, Copy)]
+struct K2200StrapProfile {
+    timings: &'static [(u32, u32); 11],
+    timing11_bits: u32,
+    mr0: u32,
+    mr5_low12: u32,
+}
+
+const K2200_STRAP4_PROFILE: K2200StrapProfile = K2200StrapProfile {
+    timings: &P0_TIMINGS_STRAP4,
+    timing11_bits: 0x0c0,
+    mr0: 0x0000_0f6d,
+    mr5_low12: 0x001,
+};
+
+const K2200_STRAP6_PROFILE: K2200StrapProfile = K2200StrapProfile {
+    timings: &P0_TIMINGS_STRAP6,
+    timing11_bits: 0x0f0,
+    mr0: 0x0000_0e75,
+    mr5_low12: 0x000,
+};
+
+const K2200_STRAP7_PROFILE: K2200StrapProfile = K2200StrapProfile {
+    timings: &P0_TIMINGS_STRAP7,
+    timing11_bits: 0x0c0,
+    mr0: 0x0000_0f6c,
+    mr5_low12: 0x000,
+};
+
+const fn k2200_strap_profile(strap: u32) -> Option<&'static K2200StrapProfile> {
+    match strap {
+        4 => Some(&K2200_STRAP4_PROFILE),
+        6 => Some(&K2200_STRAP6_PROFILE),
+        7 => Some(&K2200_STRAP7_PROFILE),
+        _ => None,
+    }
+}
 
 /// K2200 P0 arbiter registers, verified against live P0 capture.
 static P0_ARBITER: [(u32, u32); 6] = [
@@ -1507,7 +1577,7 @@ pub fn probe_gm107_k2200_mclk_stage(
         return Err(MclkError::UnsupportedBoard);
     }
     let strap = (rd(io, CRYSTAL_STRAP)? >> 2) & 0xf;
-    if strap != K2200_RAMCFG_STRAP {
+    if k2200_strap_profile(strap).is_none() {
         return Err(MclkError::UnsupportedBoard);
     }
     let parts = rd(io, FUSE_FBPA_PARTS)?;
@@ -1619,9 +1689,7 @@ pub fn boost_gm107_k2200_mclk(
         return Err(MclkError::UnsupportedBoard);
     }
     let strap = (rd(io, CRYSTAL_STRAP)? >> 2) & 0xf;
-    if strap != K2200_RAMCFG_STRAP {
-        return Err(MclkError::UnsupportedBoard);
-    }
+    let strap_profile = k2200_strap_profile(strap).ok_or(MclkError::UnsupportedBoard)?;
     let parts = rd(io, FUSE_FBPA_PARTS)?;
     if parts != 2 {
         return Err(MclkError::UnsupportedBoard);
@@ -1762,8 +1830,8 @@ pub fn boost_gm107_k2200_mclk(
         mask_wr(io, FBIO_CFG4, 0x7000, 0x2000)?;
 
         let mut i = 0;
-        while i < P0_TIMINGS.len() {
-            wr(io, P0_TIMINGS[i].0, P0_TIMINGS[i].1)?;
+        while i < strap_profile.timings.len() {
+            wr(io, strap_profile.timings[i].0, strap_profile.timings[i].1)?;
             i += 1;
             progress.timings_written = i;
         }
@@ -1772,7 +1840,7 @@ pub fn boost_gm107_k2200_mclk(
         mask_wr(io, FBIO_CFG1, 0x33f0_0000, 0x32a0_0000)?;
         wr(io, FBIO_CFG_870, 0)?;
         mask_wr(io, LTC_CFG_778, 0x700, 0x600)?;
-        mask_wr(io, FBPA_TIMING11, 0x3f0, 0x0c0)?;
+        mask_wr(io, FBPA_TIMING11, 0x3f0, strap_profile.timing11_bits)?;
 
         if let Err((e, still_in_sr)) = exit_self_refresh_tracked(io, 0x8000_0000, &mut delay_us) {
             if !still_in_sr {
@@ -1790,11 +1858,11 @@ pub fn boost_gm107_k2200_mclk(
 
         // GDDR5 mode registers (MR3, MR0, MR8, MR1, MR5, MR6, MR7).
         mask_wr(io, FBPA_MR3, 0xfff, 0x201)?;
-        wr(io, FBPA_MR0, 0x0000_0f6d)?;
+        wr(io, FBPA_MR0, strap_profile.mr0)?;
         mask_wr(io, FBPA_MR8, 0xfff, 0)?;
         delay_us(2);
         mask_wr(io, FBPA_MR1, 0xfff, 0x024)?;
-        mask_wr(io, FBPA_MR5, 0xfff, 0x001)?;
+        mask_wr(io, FBPA_MR5, 0xfff, strap_profile.mr5_low12)?;
         mask_wr(io, FBPA_MR6, 0xfff, 0x008)?;
         mask_wr(io, FBPA_MR7, 0xfff, 0x100)?;
 
@@ -2537,6 +2605,34 @@ mod tests {
             Err(MclkError::UnsupportedBoard)
         );
         assert_eq!(io.writes, 0);
+    }
+
+    #[test]
+    fn straps_6_and_7_apply_exact_profiles_and_restore() {
+        for (strap_reg, profile) in [
+            (0x8040_009au32, &K2200_STRAP6_PROFILE), // ramcfg = 6
+            (0x8040_009eu32, &K2200_STRAP7_PROFILE), // ramcfg = 7
+        ] {
+            let mut io = MockK2200::new_p8();
+            io.regs.insert(CRYSTAL_STRAP, strap_reg);
+            let mut saved = SavedK2200Mclk::EMPTY;
+            boost_gm107_k2200_mclk(
+                &mut io,
+                K2200_PCI_DEVICE,
+                K2200_SUBSYSTEM_ID,
+                Gm107MclkTarget::STOCK_P0,
+                &mut saved,
+                |_| {},
+            )
+            .expect("strap boost succeeds");
+            for &(reg, want) in profile.timings {
+                assert_eq!(io.regs[&reg], want, "strap {strap_reg:#x} reg {reg:#x}");
+            }
+            assert_eq!(io.regs[&FBPA_TIMING11] & 0x3f0, profile.timing11_bits);
+            assert_eq!(io.regs[&FBPA_MR0], profile.mr0);
+            assert_eq!(io.regs[&FBPA_MR5] & 0xfff, profile.mr5_low12);
+            restore_gm107_k2200_mclk(&mut io, &mut saved, |_| {}).expect("strap restore succeeds");
+        }
     }
 
     #[test]

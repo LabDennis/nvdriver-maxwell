@@ -1073,15 +1073,24 @@ fn k2200_preflight_fails_closed_on_bus_error_or_unexpected_baseline() {
     assert_eq!(io.write_count, 0);
 
     let mut io = Io::default();
-    io.regs.insert(PWM_DUTY, 0x20); // below K2200_MIN_ENTRY_DUTY
+    io.regs.insert(PWM_DUTY, 0x33); // below K2200_MIN_ENTRY_DUTY (0x34)
     assert!(matches!(
         boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}),
         Err(K2200BoostError::Preflight(ClockError::Readback {
             offset: PWM_DUTY,
-            value: 0x20
+            value: 0x33
         }))
     ));
     assert_eq!(io.write_count, 0);
+
+    // High-ASIC golden sample K2200 idle duty (0x36 = 937.5 mV) is accepted and restored.
+    let mut io = Io::default();
+    io.regs.insert(PWM_DUTY, 0x36);
+    let saved = boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {})
+        .expect("0x36 golden-sample entry duty accepted");
+    assert_eq!(saved.entry_duty(), 0x36);
+    restore_gm107_k2200_p0(&mut io, saved, |_| {}).expect("0x36 restore");
+    assert_eq!(io.regs[&PWM_DUTY], 0x36);
 
     // Boundary checks against target.pwm_duty (0x55) and K2200_MAX_DUTY (0x60).
     for rejected in [

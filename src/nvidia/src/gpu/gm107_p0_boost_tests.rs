@@ -1410,3 +1410,141 @@ fn thermal_guard_hysteresis_steps_and_recovers() {
     assert!(!g.is_throttled());
     assert_eq!(g.target_gpc_n(50), 50);
 }
+
+#[test]
+fn select_k2200_vf_curve_matches_all_four_dell_cards() {
+    // 04:00.0: PCH Gen2x4, strap=6, entry_duty=0x38
+    let c04 = select_k2200_vf_curve(0x38, 6, 4, 2);
+    assert_eq!(
+        c04.full,
+        Gm107VfPoint {
+            gpc_n: 50,
+            gpc_sdm: 0,
+            pwm_duty: 0x52
+        }
+    );
+    assert_eq!(c04.dram_n2, 26);
+    assert_eq!(c04.gddr5_profile, 0);
+    assert_eq!(
+        (c04.idle_duty, c04.idle_135mhz),
+        (K2200_MIN_IDLE_DUTY, true)
+    );
+
+    // 17:00.0: CPU Gen3x16, strap=4, entry_duty=0x39
+    let c17 = select_k2200_vf_curve(0x39, 4, 16, 3);
+    assert_eq!(
+        c17.full,
+        Gm107VfPoint {
+            gpc_n: 52,
+            gpc_sdm: 0,
+            pwm_duty: 0x60
+        }
+    );
+    assert_eq!(c17.dram_n2, 31);
+    assert_eq!(c17.gddr5_profile, 1);
+
+    // 65:00.0: CPU Gen3x16, strap=7, entry_duty=0x36 (Golden Sample)
+    let c65 = select_k2200_vf_curve(0x36, 7, 16, 3);
+    assert_eq!(
+        c65.full,
+        Gm107VfPoint {
+            gpc_n: 54,
+            gpc_sdm: 0,
+            pwm_duty: 0x60
+        }
+    );
+    assert_eq!(c65.dram_n2, 29);
+    assert_eq!(c65.gddr5_profile, 0);
+
+    // b3:00.0: CPU Gen3x8, strap=4, entry_duty=0x39
+    let cb3 = select_k2200_vf_curve(0x39, 4, 8, 3);
+    assert_eq!(
+        cb3.full,
+        Gm107VfPoint {
+            gpc_n: 52,
+            gpc_sdm: 0,
+            pwm_duty: 0x60
+        }
+    );
+    assert_eq!(cb3.dram_n2, 31);
+    assert_eq!(cb3.gddr5_profile, 1);
+    assert_eq!(cb3.point_for_tier(Gm107ThermalTier::Warm).gpc_n, 50);
+    assert_eq!(cb3.point_for_tier(Gm107ThermalTier::Hot).gpc_n, 44);
+}
+
+#[test]
+fn slide_vf_point_orders_voltage_and_clock_safely() {
+    let mut io = Io::default();
+    io.regs.insert(MUX, GPC_MUX_BIT);
+    io.regs.insert(GPC_PLL, PLL_ACTIVE);
+    io.regs.insert(GPC_COEFF, (48 << 8) | 0x0001_0008);
+    io.regs.insert(PWM_DUTY, 0x48);
+    io.regs.insert(GPC_UPDATE, 0x4100_1f12);
+    io.regs.insert(GPC_SDM, 0x0200_0000);
+    io.completion = UPDATE_DONE | 52;
+    io.events.clear();
+
+    // Step up: voltage (PWM_DUTY) MUST be written before clock (GPC_COEFF).
+    slide_gm107_k2200_vf_point(
+        &mut io,
+        Gm107VfPoint {
+            gpc_n: 52,
+            gpc_sdm: 0,
+            pwm_duty: 0x60,
+        },
+        |_| {},
+    )
+    .unwrap();
+    let up_writes = writes(&io);
+    let up_volt = up_writes
+        .iter()
+        .position(|&(r, v)| r == PWM_DUTY && (v & !PWM_PENDING) == 0x60)
+        .unwrap();
+    let up_clk = up_writes.iter().position(|&(r, _)| r == GPC_COEFF).unwrap();
+    assert!(up_volt < up_clk, "step-up must raise voltage before clock");
+
+    // Step down: clock (GPC_COEFF) MUST be written before voltage (PWM_DUTY).
+    io.completion = UPDATE_DONE | 48;
+    io.events.clear();
+    slide_gm107_k2200_vf_point(
+        &mut io,
+        Gm107VfPoint {
+            gpc_n: 48,
+            gpc_sdm: 0,
+            pwm_duty: 0x48,
+        },
+        |_| {},
+    )
+    .unwrap();
+    let dn_writes = writes(&io);
+    let dn_clk = dn_writes.iter().position(|&(r, _)| r == GPC_COEFF).unwrap();
+    let dn_volt = dn_writes
+        .iter()
+        .position(|&(r, v)| r == PWM_DUTY && (v & !PWM_PENDING) == 0x48)
+        .unwrap();
+    assert!(
+        dn_clk < dn_volt,
+        "step-down must lower clock before voltage"
+    );
+
+    // Failed clock slide on step-down MUST NOT lower voltage!
+    io.completion = 0; // force timeout
+    io.events.clear();
+    let err = slide_gm107_k2200_vf_point(
+        &mut io,
+        Gm107VfPoint {
+            gpc_n: 44,
+            gpc_sdm: 0,
+            pwm_duty: 0x42,
+        },
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ClockError::Timeout {
+            offset: GPC_COMPLETION
+        }
+    );
+    assert_eq!(io.regs[&PWM_DUTY], 0x48);
+}

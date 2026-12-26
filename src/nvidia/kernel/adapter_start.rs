@@ -65,6 +65,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_boost() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_vf_curve() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_idle_duty() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_idle_135mhz() -> bool;
@@ -3499,7 +3501,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::Off
     };
     #[cfg(not(nv_rs_edu_guest))]
-    let gm107_gddr5_profile = if profile.id == ChipId::Gm107 {
+    let mut gm107_gddr5_profile = if profile.id == ChipId::Gm107 {
         nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::from_param(unsafe {
             nv_rs_gm107_gddr5_profile()
         })
@@ -3816,6 +3818,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             == nv_rs_core::gpu::gm107_p0_boost::K2200_SUBSYSTEM_ID
     {
         let pci_subsystem_id = nv_rs_core::gpu::gm107_p0_boost::K2200_SUBSYSTEM_ID;
+        let vf_curve = gm107_k2200_probe_vf_curve(pci, &mut guard);
         let auto_boost = unsafe { nv_rs_gm107_boost() };
         let raw_gpc_n = unsafe { nv_rs_gm107_gpc_n() };
         let raw_dram_n2 = unsafe { nv_rs_gm107_dram_n2() };
@@ -3823,6 +3826,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let raw_ref_n1 = unsafe { nv_rs_gm107_ref_n1() };
         let gpc_n = if raw_gpc_n != 0 {
             raw_gpc_n
+        } else if let Some(c) = vf_curve {
+            c.full.gpc_n
         } else if auto_boost {
             nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget::K2200_STOCK_P0.gpc_n
         } else {
@@ -3830,6 +3835,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         };
         let dram_n2 = if raw_dram_n2 != 0 {
             raw_dram_n2
+        } else if let Some(c) = vf_curve {
+            u32::from(c.dram_n2)
         } else if auto_boost {
             u32::from(nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget::STOCK_P0.dram_n2)
         } else {
@@ -3837,9 +3844,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         };
         let duty = if raw_duty != 0 {
             raw_duty
+        } else if let Some(c) = vf_curve {
+            c.full.pwm_duty
         } else {
             nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget::K2200_STOCK_P0.pwm_duty
         };
+        if let Some(c) = vf_curve
+            && unsafe { nv_rs_gm107_gddr5_profile() } == 0
+        {
+            gm107_gddr5_profile =
+                nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::from_param(u32::from(
+                    c.gddr5_profile,
+                ))
+                .unwrap_or(nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock);
+        }
         let ref_n1 = if raw_ref_n1 != 0 {
             raw_ref_n1
         } else {
@@ -3910,6 +3928,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 mclk_target,
                 saved.entry_duty(),
                 saved_k2200_mclk_active,
+                vf_curve,
             );
         }
     }
@@ -7675,6 +7694,8 @@ struct Gm107K2200Gov {
     total_idle_ticks: u64,
     transitions: u64,
     applied_gpc_n: u32,
+    applied_pwm_duty: u32,
+    vf_curve: Option<nv_rs_core::gpu::gm107_p0_boost::Gm107VfCurve>,
     thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard,
     saved_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 }
@@ -7697,11 +7718,14 @@ impl Gm107K2200Gov {
             total_idle_ticks: 0,
             transitions: 0,
             applied_gpc_n: 0,
+            applied_pwm_duty: 0,
+            vf_curve: None,
             thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new(),
             saved_idle_pcie_gen: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     const fn active(
         gpu_id: u32,
         pci_device: u16,
@@ -7710,6 +7734,7 @@ impl Gm107K2200Gov {
         mclk_target: nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget,
         entry_duty: u32,
         want_mclk: bool,
+        vf_curve: Option<nv_rs_core::gpu::gm107_p0_boost::Gm107VfCurve>,
     ) -> Self {
         Self {
             enabled: true,
@@ -7726,10 +7751,46 @@ impl Gm107K2200Gov {
             total_idle_ticks: 0,
             transitions: 0,
             applied_gpc_n: core_target.gpc_n,
+            applied_pwm_duty: core_target.pwm_duty,
+            vf_curve,
             thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new(),
             saved_idle_pcie_gen: None,
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_k2200_probe_vf_curve(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Option<nv_rs_core::gpu::gm107_p0_boost::Gm107VfCurve> {
+    if !unsafe { nv_rs_gm107_vf_curve() } {
+        return None;
+    }
+    let entry_duty = guard.read(0x0002_0344).ok()?;
+    let ramcfg = ((guard.read(0x0010_1000).ok()? >> 2) & 0xf) as u8;
+    let lnksta = guard.read(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS).ok()?;
+    let upstream_gen = unsafe { nv_rs_pci_upstream_max_gen(pci) } as u8;
+    let pcie_link_gen = if upstream_gen != 0 {
+        upstream_gen
+    } else {
+        ((lnksta >> 16) & 0xf) as u8
+    };
+    let pcie_link_width = ((lnksta >> 20) & 0x3f) as u8;
+    let curve = nv_rs_core::gpu::gm107_p0_boost::select_k2200_vf_curve(
+        entry_duty,
+        ramcfg,
+        pcie_link_width,
+        pcie_link_gen,
+    );
+    let note = (u32::from(ramcfg) << 24)
+        | (u32::from(pcie_link_width) << 16)
+        | (curve.full.gpc_n << 8)
+        | u32::from(curve.dram_n2);
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_00d9, note) };
+    Some(curve)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -8119,6 +8180,7 @@ fn gm107_k2200_wake_if_idle(
     drop(g);
     gov.thermal = nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new();
     gov.applied_gpc_n = gov.core_target.gpc_n;
+    gov.applied_pwm_duty = gov.core_target.pwm_duty;
     gov.idle_ticks = 0;
     gov.is_p0 = true;
     gov.transitions = gov.transitions.saturating_add(1);
@@ -8230,8 +8292,16 @@ fn gm107_k2200_tick(
             if let Some(saved) = saved_core.take() {
                 gm107_k2200_restore_core(pci, &mut g, saved);
             }
-            let idle_duty = unsafe { nv_rs_gm107_idle_duty() };
-            let use_135 = unsafe { nv_rs_gm107_idle_135mhz() };
+            let raw_idle_duty = unsafe { nv_rs_gm107_idle_duty() };
+            let idle_duty = if raw_idle_duty != 0 {
+                raw_idle_duty
+            } else if let Some(curve) = gov.vf_curve {
+                curve.idle_duty
+            } else {
+                0
+            };
+            let use_135 = unsafe { nv_rs_gm107_idle_135mhz() }
+                || gov.vf_curve.is_some_and(|c| c.idle_135mhz);
             let valid_duty = (nv_rs_core::gpu::gm107_p0_boost::K2200_MIN_IDLE_DUTY
                 ..=nv_rs_core::gpu::gm107_p0_boost::K2200_MAX_DUTY)
                 .contains(&idle_duty);
@@ -8287,30 +8357,72 @@ fn gm107_k2200_tick(
             return;
         };
         gov.thermal.update(temp_c);
-        let want_n = gov.thermal.target_gpc_n(gov.core_target.gpc_n);
-        if want_n != gov.applied_gpc_n {
-            let sdm = if want_n == gov.core_target.gpc_n {
-                gov.core_target.gpc_sdm
+        if let Some(curve) = gov.vf_curve {
+            let tier = gov.thermal.tier();
+            let want = if matches!(tier, nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalTier::Full) {
+                nv_rs_core::gpu::gm107_p0_boost::Gm107VfPoint {
+                    gpc_n: gov.core_target.gpc_n,
+                    gpc_sdm: gov.core_target.gpc_sdm,
+                    pwm_duty: gov.core_target.pwm_duty,
+                }
             } else {
-                0
+                curve.point_for_tier(tier)
             };
-            if nv_rs_core::gpu::gm107_p0_boost::slide_gm107_k2200_gpc(
-                &mut McRegisters(&mut g),
-                want_n,
-                sdm,
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            )
-            .is_ok()
-            {
-                gov.applied_gpc_n = want_n;
-                let reasons = if gov.thermal.is_throttled() {
-                    nv_rs_core::gpu::thermal_power::CLOCK_REASON_SW_THERMAL
+            if want.gpc_n != gov.applied_gpc_n || want.pwm_duty != gov.applied_pwm_duty {
+                if nv_rs_core::gpu::gm107_p0_boost::slide_gm107_k2200_vf_point(
+                    &mut McRegisters(&mut g),
+                    want,
+                    |us| unsafe { nv_rs_os_busy_us(us) },
+                )
+                .is_ok()
+                {
+                    gov.applied_gpc_n = want.gpc_n;
+                    gov.applied_pwm_duty = want.pwm_duty;
+                    let reasons = if gov.thermal.is_throttled() {
+                        nv_rs_core::gpu::thermal_power::CLOCK_REASON_SW_THERMAL
+                    } else {
+                        0
+                    };
+                    crate::rmapi_node::set_live_clock_state(gov.gpu_id, false, reasons);
+                    unsafe {
+                        nv_rs_bringup_note(
+                            pci,
+                            0x4c47_00d6,
+                            ((temp_c.max(0) as u32) << 16) | want.gpc_n,
+                        );
+                    }
+                }
+            }
+        } else {
+            let want_n = gov.thermal.target_gpc_n(gov.core_target.gpc_n);
+            if want_n != gov.applied_gpc_n {
+                let sdm = if want_n == gov.core_target.gpc_n {
+                    gov.core_target.gpc_sdm
                 } else {
                     0
                 };
-                crate::rmapi_node::set_live_clock_state(gov.gpu_id, false, reasons);
-                unsafe {
-                    nv_rs_bringup_note(pci, 0x4c47_00d6, ((temp_c.max(0) as u32) << 16) | want_n);
+                if nv_rs_core::gpu::gm107_p0_boost::slide_gm107_k2200_gpc(
+                    &mut McRegisters(&mut g),
+                    want_n,
+                    sdm,
+                    |us| unsafe { nv_rs_os_busy_us(us) },
+                )
+                .is_ok()
+                {
+                    gov.applied_gpc_n = want_n;
+                    let reasons = if gov.thermal.is_throttled() {
+                        nv_rs_core::gpu::thermal_power::CLOCK_REASON_SW_THERMAL
+                    } else {
+                        0
+                    };
+                    crate::rmapi_node::set_live_clock_state(gov.gpu_id, false, reasons);
+                    unsafe {
+                        nv_rs_bringup_note(
+                            pci,
+                            0x4c47_00d6,
+                            ((temp_c.max(0) as u32) << 16) | want_n,
+                        );
+                    }
                 }
             }
         }

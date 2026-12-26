@@ -659,6 +659,10 @@ static bool gm107_boost = true;
 module_param(gm107_boost, bool, 0444);
 MODULE_PARM_DESC(gm107_boost, "Auto-enable GM107 (Quadro K2200) Stock-P0 boost & dynamic P8/P0 idle governor (default 1 on k2200-maxwell)");
 bool nv_rs_gm107_boost(void) { return READ_ONCE(gm107_boost); }
+static bool gm107_vf_curve = false;
+module_param(gm107_vf_curve, bool, 0444);
+MODULE_PARM_DESC(gm107_vf_curve, "Opt-in GM107 (Quadro K2200) per-card auto V/F curve + deep idle + strap-safe timings (default 0)");
+bool nv_rs_gm107_vf_curve(void) { return READ_ONCE(gm107_vf_curve); }
 static unsigned int gm107_idle_duty = 0;
 module_param(gm107_idle_duty, uint, 0644);
 MODULE_PARM_DESC(gm107_idle_duty, "Optional GM107 (Quadro K2200) deep-idle PWM duty (0=keep boot duty, 0x20..0x3a)");

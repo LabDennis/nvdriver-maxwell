@@ -1091,6 +1091,150 @@ impl Gm107ThermalGuard {
     }
 }
 
+/// One coupled `(gpc_n, gpc_sdm, pwm_duty)` V/F operating point for a K2200.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gm107VfPoint {
+    pub gpc_n: u32,
+    pub gpc_sdm: u8,
+    pub pwm_duty: u32,
+}
+
+/// Per-card 3-tier thermal V/F curve plus MCLK/timing/deep-idle profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gm107VfCurve {
+    pub full: Gm107VfPoint,
+    pub warm: Gm107VfPoint,
+    pub hot: Gm107VfPoint,
+    pub dram_n2: u8,
+    pub gddr5_profile: u8,
+    pub idle_duty: u32,
+    pub idle_135mhz: bool,
+}
+
+impl Gm107VfCurve {
+    pub const fn point_for_tier(&self, tier: Gm107ThermalTier) -> Gm107VfPoint {
+        match tier {
+            Gm107ThermalTier::Full => self.full,
+            Gm107ThermalTier::Warm => self.warm,
+            Gm107ThermalTier::Hot => self.hot,
+        }
+    }
+}
+
+/// Selects a live-verified Quadro K2200 V/F curve from hardware ASIC quality
+/// (`entry_duty`), memory strap (`ramcfg`), and negotiated PCIe slot capability.
+pub const fn select_k2200_vf_curve(
+    entry_duty: u32,
+    ramcfg: u8,
+    pcie_link_width: u8,
+    pcie_link_gen: u8,
+) -> Gm107VfCurve {
+    // Only apply Mild timing tightening on fully verified ramcfg=4 cards; keep Samsung
+    // ramcfg=6 (already tighter factory t0=22) and ramcfg=7 (loose t0=31) on Stock timings.
+    let gddr5_profile = if ramcfg == 4 { 1 } else { 0 };
+    if pcie_link_width <= 4 || pcie_link_gen <= 2 {
+        // Low-power / narrow PCH slot (e.g. 04:00.0 SLOT5 Gen2x4, 25 W spec).
+        Gm107VfCurve {
+            full: Gm107VfPoint {
+                gpc_n: 50,
+                gpc_sdm: 0,
+                pwm_duty: 0x52,
+            },
+            warm: Gm107VfPoint {
+                gpc_n: 48,
+                gpc_sdm: 0,
+                pwm_duty: 0x48,
+            },
+            hot: Gm107VfPoint {
+                gpc_n: 42,
+                gpc_sdm: 0,
+                pwm_duty: 0x42,
+            },
+            dram_n2: 26,
+            gddr5_profile,
+            idle_duty: K2200_MIN_IDLE_DUTY,
+            idle_135mhz: true,
+        }
+    } else if entry_duty <= 0x37 {
+        // Golden-sample high-ASIC full slot (e.g. 65:00.0 entry_duty=0x36, SLOT2 75 W).
+        Gm107VfCurve {
+            full: Gm107VfPoint {
+                gpc_n: 54,
+                gpc_sdm: 0,
+                pwm_duty: 0x60,
+            },
+            warm: Gm107VfPoint {
+                gpc_n: 52,
+                gpc_sdm: 0,
+                pwm_duty: 0x50,
+            },
+            hot: Gm107VfPoint {
+                gpc_n: 48,
+                gpc_sdm: 0,
+                pwm_duty: 0x44,
+            },
+            dram_n2: if ramcfg == 4 { 31 } else { 29 },
+            gddr5_profile,
+            idle_duty: K2200_MIN_IDLE_DUTY,
+            idle_135mhz: true,
+        }
+    } else {
+        // Standard-ASIC full slot (e.g. 17:00.0 SLOT4 & b3:00.0 SLOT1).
+        Gm107VfCurve {
+            full: Gm107VfPoint {
+                gpc_n: 52,
+                gpc_sdm: 0,
+                pwm_duty: 0x60,
+            },
+            warm: Gm107VfPoint {
+                gpc_n: 50,
+                gpc_sdm: 0,
+                pwm_duty: 0x50,
+            },
+            hot: Gm107VfPoint {
+                gpc_n: 44,
+                gpc_sdm: 0,
+                pwm_duty: 0x48,
+            },
+            dram_n2: if ramcfg == 4 { 31 } else { 29 },
+            gddr5_profile,
+            idle_duty: K2200_MIN_IDLE_DUTY,
+            idle_135mhz: true,
+        }
+    }
+}
+
+/// Safely slides both GPCPLL multiplier and core PWM duty while already in P0.
+/// Always raises voltage BEFORE raising clock, and lowers clock BEFORE lowering voltage.
+#[inline(never)]
+pub fn slide_gm107_k2200_vf_point(
+    io: &mut impl RegisterIo,
+    point: Gm107VfPoint,
+    mut delay_us: impl FnMut(u32),
+) -> Result<(), ClockError> {
+    if !(22..=56).contains(&point.gpc_n)
+        || !(K2200_MIN_ENTRY_DUTY..=K2200_MAX_DUTY).contains(&point.pwm_duty)
+    {
+        return Err(ClockError::UnsupportedBoard);
+    }
+    let cur_duty = read(io, PWM_DUTY)?;
+    let cur_n = (read(io, GPC_COEFF)? >> 8) & 0xff;
+    if point.pwm_duty > cur_duty {
+        set_voltage(io, point.pwm_duty, &mut delay_us)?;
+        if cur_n != point.gpc_n {
+            slide_gm107_k2200_gpc(io, point.gpc_n, point.gpc_sdm, &mut delay_us)?;
+        }
+    } else if point.pwm_duty < cur_duty {
+        if cur_n != point.gpc_n {
+            slide_gm107_k2200_gpc(io, point.gpc_n, point.gpc_sdm, &mut delay_us)?;
+        }
+        set_voltage(io, point.pwm_duty, &mut delay_us)?;
+    } else if cur_n != point.gpc_n {
+        slide_gm107_k2200_gpc(io, point.gpc_n, point.gpc_sdm, &mut delay_us)?;
+    }
+    Ok(())
+}
+
 /// Raises a Quadro K2200 (`10de:13ba`, `10de:1097`) to a validated P0/OC operating point.
 #[inline(never)]
 pub fn boost_gm107_k2200(

@@ -173,6 +173,7 @@ u32 nv_rs_gm107_vid_duty(void);
 u32 nv_rs_gm107_dram_n2(void);
 u32 nv_rs_gm107_ref_n1(void);
 bool nv_rs_gm107_boost(void);
+bool nv_rs_gm107_vf_curve(void);
 u32 nv_rs_gm107_idle_duty(void);
 bool nv_rs_gm107_idle_135mhz(void);
 void nv_rs_gpu_owner_client_open(struct nv_rs_gpu_owner *owner);

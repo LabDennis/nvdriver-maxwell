@@ -166,6 +166,7 @@ size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 u32 nv_rs_force_pcie_gen(void);
 u32 nv_rs_gm107_gpc_n(void);
+s32 nv_rs_gm107_gpc_sdm(void);
 u32 nv_rs_gm107_xbar_n(void);
 u32 nv_rs_gm107_sys_n(void);
 u32 nv_rs_gm107_vid_duty(void);

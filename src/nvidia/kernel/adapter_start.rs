@@ -51,6 +51,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_gpc_n() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_gpc_sdm() -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_xbar_n() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_sys_n() -> u32;
@@ -3843,15 +3845,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         } else {
             u32::from(nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget::STOCK_P0.ref_n1)
         };
-        let sdm = if gpc_n == 39 { 0x0du8 } else { 0x00u8 };
+        let raw_sdm = unsafe { nv_rs_gm107_gpc_sdm() };
+        let sdm = if raw_sdm != 0 && (-16..=16).contains(&raw_sdm) {
+            (raw_sdm as i8) as u8
+        } else if gpc_n == 39 {
+            0x0du8
+        } else {
+            0x00u8
+        };
         let raw_xbar_n = unsafe { nv_rs_gm107_xbar_n() };
-        let xbar_coeff = if (60..=92).contains(&raw_xbar_n) {
+        let xbar_coeff = if (60..=100).contains(&raw_xbar_n) {
             0x0001_001d | (raw_xbar_n << 8)
         } else {
             0x0001_4a1d
         };
         let raw_sys_n = unsafe { nv_rs_gm107_sys_n() };
-        let sys_coeff = if (60..=92).contains(&raw_sys_n) {
+        let sys_coeff = if (60..=100).contains(&raw_sys_n) {
             0x0001_001f | (raw_sys_n << 8)
         } else {
             0x0001_481f

@@ -631,13 +631,17 @@ static unsigned int gm107_gpc_n = 0;
 module_param(gm107_gpc_n, uint, 0444);
 MODULE_PARM_DESC(gm107_gpc_n, "Opt-in GM107 (Quadro K2200) GPCPLL N multiplier override (0=disabled, 36..56)");
 u32 nv_rs_gm107_gpc_n(void) { return READ_ONCE(gm107_gpc_n); }
+static int gm107_gpc_sdm = 0;
+module_param(gm107_gpc_sdm, int, 0444);
+MODULE_PARM_DESC(gm107_gpc_sdm, "Opt-in GM107 (Quadro K2200) GPCPLL signed SDM_DIN byte (-16..16, ~1.58 MHz/step)");
+s32 nv_rs_gm107_gpc_sdm(void) { return READ_ONCE(gm107_gpc_sdm); }
 static unsigned int gm107_xbar_n = 0;
 module_param(gm107_xbar_n, uint, 0444);
-MODULE_PARM_DESC(gm107_xbar_n, "Opt-in GM107 (Quadro K2200) XBAR (HUBK07) PLL N multiplier override (0=stock 74, 60..92)");
+MODULE_PARM_DESC(gm107_xbar_n, "Opt-in GM107 (Quadro K2200) XBAR (HUBK07) PLL N multiplier override (0=stock 74, 60..100)");
 u32 nv_rs_gm107_xbar_n(void) { return READ_ONCE(gm107_xbar_n); }
 static unsigned int gm107_sys_n = 0;
 module_param(gm107_sys_n, uint, 0444);
-MODULE_PARM_DESC(gm107_sys_n, "Opt-in GM107 (Quadro K2200) SYS (HUBK06) PLL N multiplier override (0=stock 72, 60..92)");
+MODULE_PARM_DESC(gm107_sys_n, "Opt-in GM107 (Quadro K2200) SYS (HUBK06) PLL N multiplier override (0=stock 72, 60..100)");
 u32 nv_rs_gm107_sys_n(void) { return READ_ONCE(gm107_sys_n); }
 static unsigned int gm107_vid_duty = 0;
 module_param(gm107_vid_duty, uint, 0444);
@@ -645,7 +649,7 @@ MODULE_PARM_DESC(gm107_vid_duty, "Opt-in GM107 (Quadro K2200) THERM_VID1_PWM dut
 u32 nv_rs_gm107_vid_duty(void) { return READ_ONCE(gm107_vid_duty); }
 static unsigned int gm107_dram_n2 = 0;
 module_param(gm107_dram_n2, uint, 0444);
-MODULE_PARM_DESC(gm107_dram_n2, "Opt-in GM107 (Quadro K2200) DRAMPLL N2 multiplier (0=disabled, 24..32 => 2505..3340 MHz)");
+MODULE_PARM_DESC(gm107_dram_n2, "Opt-in GM107 (Quadro K2200) DRAMPLL N2 multiplier (0=disabled, 24..35 => 2505..3654 MHz)");
 u32 nv_rs_gm107_dram_n2(void) { return READ_ONCE(gm107_dram_n2); }
 static unsigned int gm107_ref_n1 = 0;
 module_param(gm107_ref_n1, uint, 0444);

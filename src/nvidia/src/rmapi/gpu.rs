@@ -12217,11 +12217,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let Some((format, default_space)) = self
+        let Some((format, default_space, uses_gsp_rm)) = self
             .gpus
             .facts_mut(device.gpu_id)
             .filter(|facts| facts.boot0 != 0)
-            .map(|facts| (facts.mmu_format(), facts.default_space()))
+            .map(|facts| {
+                (
+                    facts.mmu_format(),
+                    facts.default_space(),
+                    facts.uses_gsp_rm(),
+                )
+            })
         else {
             return status::NOT_SUPPORTED;
         };
@@ -12244,12 +12250,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             self.classes.alloc_space_id()
         };
+        let directory =
+            if !uses_gsp_rm && matches!(space, Constructed::New(vas) if !vas.externally_owned) {
+                self.engine
+                    .default_page_dir(device.gpu_id)
+                    .map(|address| PageDir {
+                        address,
+                        entries: 0,
+                        sysmem: false,
+                    })
+            } else {
+                None
+            };
         if let Err(st) = self.classes.insert_space_entry(SpaceEntry {
             client: object.client,
             handle: object.handle,
             space_id,
             space,
-            directory: None,
+            directory,
         }) {
             return st;
         }

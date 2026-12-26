@@ -22337,6 +22337,90 @@ mod pr10_tests {
     }
 
     #[test]
+    fn maxwell_internal_0x90f1_attaches_and_dups_default_page_dir() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x100u32;
+        node.gpus
+            .add(gsp_gpu(0, gpu_id, 0x13ba, 0x1170_00a2))
+            .unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(10, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        eng.allow_channel_alloc = true;
+
+        let cl = 0xc1d0_0001u32;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, 0, cl, 0x41, &mut []),
+            0
+        );
+        let mut dev_p = [0u8; 56];
+        dev_p[4..8].copy_from_slice(&cl.to_le_bytes());
+        dev_p[16..20].copy_from_slice(&4u32.to_le_bytes());
+        let dev = 0xfade_0001u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                dev,
+                CLASS_DEVICE,
+                &mut dev_p
+            ),
+            0
+        );
+
+        let mut vas_p = [0u8; 56];
+        vas_p[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let vas = 0xfade_0003u32;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, vas, 0x90f1, &mut vas_p),
+            0
+        );
+
+        let expected = Some(PageDir {
+            address: 0x7_fdf6_4000,
+            entries: 0,
+            sysmem: false,
+        });
+        assert_eq!(node.classes.space_directory(cl, vas), expected);
+        assert_eq!(
+            node.classes
+                .resolve_space_page_dir_checked_with_gpu(cl, vas, dev, 0),
+            Ok(expected.map(|d| (gpu_id, d)))
+        );
+
+        let dup = 0xbeef_0300u32;
+        let mut dup_top = [0u8; 28];
+        dup_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&dup.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&cl.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&vas.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_DUP_OBJECT,
+                &mut dup_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(node.classes.space_directory(cl, dup), expected);
+        assert_eq!(
+            node.classes
+                .resolve_space_page_dir_checked_with_gpu(cl, dup, dev, 0),
+            Ok(expected.map(|d| (gpu_id, d)))
+        );
+    }
+
+    #[test]
     fn split_vas_pdb_dma_map_unmap_pending_cleanup_and_async_scrub() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1061u32;

@@ -2999,6 +2999,188 @@ pub mod fifo {
     }
 }
 
+/// Storm-guarded Maxwell (`GM107`–`GM206`) PFIFO/PBDMA SW-method interrupt helpers.
+///
+/// Unlike Pascal (`GP100`+) and Volta (`GV100`), Maxwell does not implement
+/// `NV_PMC_INTR_EN_SET(0)` (`0x160`) or `NV_PMC_INTR_EN_CLEAR(0)` (`0x180`);
+/// stall interrupt masking uses `NV_PMC_INTR_EN_0` (`0x140`). `GM107`/`GM108`
+/// expose only two PBDMA units (`0` and `1`).
+pub mod maxwell_irq {
+    use super::chip::ChipId;
+    use super::readable_u32;
+    use crate::gpu::registers::RegisterIo;
+    use nv_rs_abi::NvStatus;
+
+    pub const MAXWELL_PMC_INTR_0: u32 = 0x0000_0100;
+    pub const MAXWELL_PMC_INTR_EN_0: u32 = 0x0000_0140;
+    pub const MAXWELL_PFIFO_CFG0: u32 = 0x0000_2004;
+    pub const MAXWELL_PFIFO_INTR_0: u32 = 0x0000_2100;
+    pub const MAXWELL_PFIFO_INTR_EN_0: u32 = 0x0000_2140;
+    pub const MAXWELL_PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
+    pub const MAXWELL_PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
+    pub const MAXWELL_PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
+    pub const MAXWELL_PPBDMA_DATA0_BASE: u32 = 0x0004_00c4;
+    pub const MAXWELL_PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
+    pub const MAXWELL_PPBDMA_INTR_1_BASE: u32 = 0x0004_0148;
+    pub const MAXWELL_PPBDMA_STRIDE: u32 = 0x2000;
+    pub const MAXWELL_PPBDMA_METHOD0_VALID: u32 = 0x8000_0000;
+    pub const MAXWELL_PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
+    pub const MAXWELL_XVE_EOI: u32 = 0x0008_8704;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MaxwellIrqEvent {
+        SwMethod {
+            pbdma: u32,
+            method0: u32,
+            data0: u32,
+        },
+        OtherPbdma {
+            pbdma: u32,
+            intr0: u32,
+            intr1: u32,
+            method0: u32,
+            data0: u32,
+        },
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct MaxwellIrqServiceOutcome {
+        pub sw_methods: u32,
+        pub other_pbdma_intr0: u32,
+        pub other_pbdma_intr1: u32,
+        pub remaining_pmc0: u32,
+    }
+
+    /// Valid PBDMA index bitmask for `chip`.
+    /// `GM107`/`GM108` always have exactly two units (`0x3`) and must not read `0x2004`.
+    pub fn maxwell_pbdma_mask(chip: ChipId, cfg0: Option<u32>) -> u32 {
+        match chip {
+            ChipId::Gm107 | ChipId::Gm108 => 0x3,
+            ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 => {
+                let Some(val) = cfg0 else {
+                    return 0;
+                };
+                if !readable_u32(val) {
+                    return 0;
+                }
+                let n = (val & 0xff).min(14);
+                if n == 0 {
+                    0
+                } else {
+                    (1u32 << n) - 1
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn maxwell_irq_mask<Io: RegisterIo>(io: &mut Io) -> Result<(), NvStatus> {
+        io.write32(MAXWELL_PMC_INTR_EN_0, 0)?;
+        let _ = io.read32(MAXWELL_PMC_INTR_EN_0)?;
+        Ok(())
+    }
+
+    pub fn maxwell_irq_unmask<Io: RegisterIo>(io: &mut Io) -> Result<(), NvStatus> {
+        io.write32(MAXWELL_XVE_EOI, 0)?;
+        io.write32(MAXWELL_PMC_INTR_EN_0, 1)?;
+        let _ = io.read32(MAXWELL_PMC_INTR_EN_0)?;
+        Ok(())
+    }
+
+    pub fn maxwell_irq_top<Io: RegisterIo>(io: &mut Io) -> Result<bool, NvStatus> {
+        let pmc0 = io.read32(MAXWELL_PMC_INTR_0)?;
+        if pmc0 == 0 || pmc0 == u32::MAX {
+            return Ok(false);
+        }
+        maxwell_irq_mask(io)?;
+        Ok(true)
+    }
+
+    pub fn maxwell_irq_drain_pbdma<Io: RegisterIo, F: FnMut(MaxwellIrqEvent)>(
+        io: &mut Io,
+        pbdma_mask: u32,
+        max_iters: u32,
+        mut on_event: F,
+    ) -> Result<MaxwellIrqServiceOutcome, NvStatus> {
+        let mut outcome = MaxwellIrqServiceOutcome::default();
+        for _ in 0..max_iters {
+            let fifo = io.read32(MAXWELL_PFIFO_INTR_0)?;
+            if fifo == u32::MAX || (fifo & MAXWELL_PFIFO_INTR_0_PBDMA_INTR) == 0 {
+                break;
+            }
+            let ids = io.read32(MAXWELL_PFIFO_INTR_PBDMA_ID)?;
+            if ids == u32::MAX {
+                break;
+            }
+            let mut rem = ids & pbdma_mask;
+            if rem == 0 {
+                break;
+            }
+            let mut handled = false;
+            while rem != 0 {
+                let p = rem.trailing_zeros();
+                rem &= !(1u32 << p);
+                let stride = p * MAXWELL_PPBDMA_STRIDE;
+                let reg0 = MAXWELL_PPBDMA_INTR_0_BASE + stride;
+                let reg1 = MAXWELL_PPBDMA_INTR_1_BASE + stride;
+                let reg_m0 = MAXWELL_PPBDMA_METHOD0_BASE + stride;
+                let reg_d0 = MAXWELL_PPBDMA_DATA0_BASE + stride;
+                let i0 = io.read32(reg0)?;
+                let i1 = io.read32(reg1)?;
+                let valid_i0 = if i0 != u32::MAX { i0 } else { 0 };
+                let valid_i1 = if i1 != u32::MAX { i1 } else { 0 };
+                if valid_i0 == 0 && valid_i1 == 0 {
+                    continue;
+                }
+                let m0 = io.read32(reg_m0)?;
+                let d0 = io.read32(reg_d0)?;
+                let is_sw = (valid_i0 & MAXWELL_PPBDMA_INTR_0_DEVICE) != 0;
+                if is_sw {
+                    outcome.sw_methods = outcome.sw_methods.saturating_add(1);
+                    on_event(MaxwellIrqEvent::SwMethod {
+                        pbdma: p,
+                        method0: m0,
+                        data0: d0,
+                    });
+                    if m0 != u32::MAX && (m0 & MAXWELL_PPBDMA_METHOD0_VALID) != 0 {
+                        io.write32(reg_m0, m0 & !MAXWELL_PPBDMA_METHOD0_VALID)?;
+                    }
+                    io.write32(reg0, MAXWELL_PPBDMA_INTR_0_DEVICE)?;
+                    let _ = io.read32(reg0)?;
+                    handled = true;
+                }
+                let other_i0 = valid_i0 & !MAXWELL_PPBDMA_INTR_0_DEVICE;
+                if other_i0 != 0 || valid_i1 != 0 {
+                    outcome.other_pbdma_intr0 |= other_i0;
+                    outcome.other_pbdma_intr1 |= valid_i1;
+                    on_event(MaxwellIrqEvent::OtherPbdma {
+                        pbdma: p,
+                        intr0: other_i0,
+                        intr1: valid_i1,
+                        method0: m0,
+                        data0: d0,
+                    });
+                    if !is_sw && m0 != u32::MAX && (m0 & MAXWELL_PPBDMA_METHOD0_VALID) != 0 {
+                        io.write32(reg_m0, m0 & !MAXWELL_PPBDMA_METHOD0_VALID)?;
+                    }
+                    if other_i0 != 0 {
+                        io.write32(reg0, other_i0)?;
+                    }
+                    if valid_i1 != 0 {
+                        io.write32(reg1, valid_i1)?;
+                    }
+                    handled = true;
+                }
+            }
+            if !handled {
+                break;
+            }
+        }
+        outcome.remaining_pmc0 = io.read32(MAXWELL_PMC_INTR_0)?;
+        Ok(outcome)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -6158,5 +6340,183 @@ mod tests {
             extractor.contains("0x1147e08"),
             "extract_gv100_firmware.py must include GM107 GR netlist descriptor 0x1147e08 in gm20x.fw"
         );
+    }
+
+    #[test]
+    fn maxwell_pbdma_mask_bounds_by_chip() {
+        use chip::ChipId;
+        use maxwell_irq::maxwell_pbdma_mask;
+
+        assert_eq!(maxwell_pbdma_mask(ChipId::Gm107, None), 0x3);
+        assert_eq!(maxwell_pbdma_mask(ChipId::Gm107, Some(0xbadf_1100)), 0x3);
+        assert_eq!(maxwell_pbdma_mask(ChipId::Gm108, Some(0xffff_ffff)), 0x3);
+        assert_eq!(maxwell_pbdma_mask(ChipId::Gm200, Some(4)), 0xf);
+        assert_eq!(
+            maxwell_pbdma_mask(ChipId::Gm204, Some(20)),
+            (1u32 << 14) - 1
+        );
+        assert_eq!(maxwell_pbdma_mask(ChipId::Gm206, Some(0)), 0);
+        assert_eq!(maxwell_pbdma_mask(ChipId::Gm206, Some(0xbadf_1100)), 0);
+        assert_eq!(maxwell_pbdma_mask(ChipId::Gm206, Some(u32::MAX)), 0);
+        assert_eq!(maxwell_pbdma_mask(ChipId::Gm206, None), 0);
+        assert_eq!(maxwell_pbdma_mask(ChipId::Gp100, Some(4)), 0);
+    }
+
+    struct MockMaxwellIrqIo {
+        pmc0: u32,
+        en0: u32,
+        fifo_intr: u32,
+        pbdma_ids: u32,
+        intr0: [u32; 2],
+        intr1: [u32; 2],
+        sw_queue: Vec<(u32, u32)>,
+        method0: u32,
+        data0: u32,
+        writes: Vec<(u32, u32)>,
+        reads: Vec<u32>,
+    }
+
+    impl crate::gpu::registers::RegisterIo for MockMaxwellIrqIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            use maxwell_irq::*;
+            self.reads.push(offset);
+            let val = match offset {
+                MAXWELL_PMC_INTR_0 => self.pmc0,
+                MAXWELL_PMC_INTR_EN_0 => self.en0,
+                MAXWELL_PFIFO_INTR_0 => self.fifo_intr,
+                MAXWELL_PFIFO_INTR_PBDMA_ID => self.pbdma_ids,
+                MAXWELL_PPBDMA_METHOD0_BASE => self.method0,
+                MAXWELL_PPBDMA_DATA0_BASE => self.data0,
+                MAXWELL_PPBDMA_INTR_0_BASE => self.intr0[0],
+                MAXWELL_PPBDMA_INTR_1_BASE => self.intr1[0],
+                o if o == MAXWELL_PPBDMA_INTR_0_BASE + MAXWELL_PPBDMA_STRIDE => self.intr0[1],
+                o if o == MAXWELL_PPBDMA_INTR_1_BASE + MAXWELL_PPBDMA_STRIDE => self.intr1[1],
+                o if o >= MAXWELL_PPBDMA_INTR_0_BASE + 2 * MAXWELL_PPBDMA_STRIDE => {
+                    panic!("touched out-of-range PBDMA register {o:#x}")
+                }
+                _ => 0,
+            };
+            Ok(val)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            use maxwell_irq::*;
+            self.writes.push((offset, value));
+            match offset {
+                MAXWELL_PMC_INTR_EN_0 => self.en0 = value,
+                MAXWELL_XVE_EOI => {}
+                MAXWELL_PPBDMA_METHOD0_BASE => self.method0 = value,
+                MAXWELL_PPBDMA_INTR_0_BASE => {
+                    self.intr0[0] &= !value;
+                    if value & MAXWELL_PPBDMA_INTR_0_DEVICE != 0 && !self.sw_queue.is_empty() {
+                        let (m, d) = self.sw_queue.remove(0);
+                        self.method0 = m;
+                        self.data0 = d;
+                        self.intr0[0] |= MAXWELL_PPBDMA_INTR_0_DEVICE;
+                    }
+                    if self.intr0[0] == 0
+                        && self.intr1[0] == 0
+                        && self.intr0[1] == 0
+                        && self.intr1[1] == 0
+                    {
+                        self.pbdma_ids = 0;
+                        self.fifo_intr &= !MAXWELL_PFIFO_INTR_0_PBDMA_INTR;
+                        if self.fifo_intr == 0 {
+                            self.pmc0 &= !0x100;
+                        }
+                    }
+                }
+                MAXWELL_PPBDMA_INTR_1_BASE => self.intr1[0] &= !value,
+                o if o == MAXWELL_PPBDMA_INTR_0_BASE + MAXWELL_PPBDMA_STRIDE => {
+                    self.intr0[1] &= !value;
+                }
+                o if o == MAXWELL_PPBDMA_INTR_1_BASE + MAXWELL_PPBDMA_STRIDE => {
+                    self.intr1[1] &= !value;
+                }
+                o if o >= MAXWELL_PPBDMA_INTR_0_BASE + 2 * MAXWELL_PPBDMA_STRIDE => {
+                    panic!("wrote out-of-range PBDMA register {o:#x}")
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn maxwell_irq_top_unmask_and_burst_drain() {
+        use maxwell_irq::*;
+
+        let mut io = MockMaxwellIrqIo {
+            pmc0: 0,
+            en0: 1,
+            fifo_intr: 0,
+            pbdma_ids: 0,
+            intr0: [0; 2],
+            intr1: [0; 2],
+            sw_queue: Vec::new(),
+            method0: 0,
+            data0: 0,
+            writes: Vec::new(),
+            reads: Vec::new(),
+        };
+        assert_eq!(maxwell_irq_top(&mut io), Ok(false));
+        assert_eq!(io.en0, 1);
+
+        io.pmc0 = u32::MAX;
+        assert_eq!(maxwell_irq_top(&mut io), Ok(false));
+
+        io.pmc0 = 0x100;
+        assert_eq!(maxwell_irq_top(&mut io), Ok(true));
+        assert_eq!(io.en0, 0);
+
+        io.writes.clear();
+        io.reads.clear();
+        assert_eq!(maxwell_irq_unmask(&mut io), Ok(()));
+        assert_eq!(
+            io.writes,
+            vec![(MAXWELL_XVE_EOI, 0), (MAXWELL_PMC_INTR_EN_0, 1)]
+        );
+        assert_eq!(io.reads, vec![MAXWELL_PMC_INTR_EN_0]);
+
+        // Drain 3-method SW burst (SET_OBJECT 0x9072 + 0x0104 + 0x0108) with higher
+        // PBDMA bits set in 0x25a0 to prove GM107 mask 0x3 never touches PBDMA >= 2.
+        io.fifo_intr = MAXWELL_PFIFO_INTR_0_PBDMA_INTR;
+        io.pbdma_ids = 0x0000_00fd;
+        io.intr0[0] = MAXWELL_PPBDMA_INTR_0_DEVICE;
+        io.method0 = 0x8046_0001;
+        io.data0 = 0x0000_9072;
+        io.sw_queue = vec![(0x8006_0105, 0x0000_0000), (0x8006_0109, 0x040c_0160)];
+        let mut seen = Vec::new();
+        let out = maxwell_irq_drain_pbdma(&mut io, 0x3, 64, |ev| seen.push(ev)).unwrap();
+        assert_eq!(out.sw_methods, 3);
+        assert_eq!(out.other_pbdma_intr0, 0);
+        assert_eq!(out.other_pbdma_intr1, 0);
+        assert_eq!(out.remaining_pmc0, 0);
+        assert_eq!(
+            seen,
+            vec![
+                MaxwellIrqEvent::SwMethod {
+                    pbdma: 0,
+                    method0: 0x8046_0001,
+                    data0: 0x0000_9072,
+                },
+                MaxwellIrqEvent::SwMethod {
+                    pbdma: 0,
+                    method0: 0x8006_0105,
+                    data0: 0x0000_0000,
+                },
+                MaxwellIrqEvent::SwMethod {
+                    pbdma: 0,
+                    method0: 0x8006_0109,
+                    data0: 0x040c_0160,
+                },
+            ]
+        );
+        assert_eq!(io.method0 & MAXWELL_PPBDMA_METHOD0_VALID, 0);
+
+        // Storm-breaker: unrelated PMC bit remains asserted.
+        io.pmc0 = 0x0000_1000;
+        let out2 = maxwell_irq_drain_pbdma(&mut io, 0x3, 64, |_| {}).unwrap();
+        assert_eq!(out2.remaining_pmc0, 0x0000_1000);
     }
 }

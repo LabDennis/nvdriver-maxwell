@@ -5,6 +5,8 @@
 //! and VRAM (instance blocks, USERD clear, runlist buffers, context buffers via the
 //! BAR0 PRAMIN window `0x1700` / `0x700000`, saving and restoring `0x1700`).
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
+#[cfg(not(nv_rs_edu_guest))]
+use crate::irq::{INTX, MSI};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -81,8 +83,21 @@ unsafe extern "C" {
     fn nv_rs_os_sleep_us(microseconds: u32);
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_prepare(
+        pci: *mut c_void,
+        allowed: u32,
+        max_vectors: u32,
+        ops: *const IrqCallbacks,
+        context: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_close(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_uvm_alloc_fault_ring(
         gpu_id: u32,
         entries: u32,
@@ -1015,6 +1030,166 @@ static LIVE_IRQ_OPS: IrqCallbacks = IrqCallbacks {
     unmask: live_irq_unmask,
     top: live_irq_top,
     thread: live_irq_thread,
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+struct MaxwellIrqContext {
+    pci: AtomicPtr<c_void>,
+    pbdma_mask: AtomicU32,
+    armed: AtomicBool,
+    stuck: AtomicBool,
+    sw_logged: AtomicU32,
+    err_logged: AtomicU32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl MaxwellIrqContext {
+    const fn new() -> Self {
+        Self {
+            pci: AtomicPtr::new(core::ptr::null_mut()),
+            pbdma_mask: AtomicU32::new(0),
+            armed: AtomicBool::new(false),
+            stuck: AtomicBool::new(false),
+            sw_logged: AtomicU32::new(0),
+            err_logged: AtomicU32::new(0),
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static MAXWELL_IRQ_CONTEXTS: [MaxwellIrqContext; MAX_LIVE_GPUS] =
+    [const { MaxwellIrqContext::new() }; MAX_LIVE_GPUS];
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn maxwell_irq_mask_cb(ctx: *mut c_void) -> i32 {
+    unsafe {
+        if ctx.is_null() {
+            return -22;
+        }
+        let mctx = &*ctx.cast::<MaxwellIrqContext>();
+        mctx.armed.store(false, Ordering::SeqCst);
+        let pci = mctx.pci.load(Ordering::Acquire);
+        if !pci.is_null() {
+            let mut irq_io = IrqTopIo(pci);
+            let _ = legacy_hal::maxwell_irq::maxwell_irq_mask(&mut irq_io);
+        }
+        0
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn maxwell_irq_unmask_cb(ctx: *mut c_void) -> i32 {
+    unsafe {
+        if ctx.is_null() {
+            return -22;
+        }
+        let mctx = &*ctx.cast::<MaxwellIrqContext>();
+        let pci = mctx.pci.load(Ordering::Acquire);
+        if pci.is_null() || mctx.stuck.load(Ordering::Acquire) {
+            return -5;
+        }
+        let mut irq_io = IrqTopIo(pci);
+        let _ = legacy_hal::maxwell_irq::maxwell_irq_unmask(&mut irq_io);
+        mctx.armed.store(true, Ordering::SeqCst);
+        0
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn maxwell_irq_top_cb(ctx: *mut c_void, _vector: u32) -> u32 {
+    unsafe {
+        if ctx.is_null() {
+            return NONE;
+        }
+        let mctx = &*ctx.cast::<MaxwellIrqContext>();
+        if !mctx.armed.load(Ordering::Acquire) {
+            return NONE;
+        }
+        let pci = mctx.pci.load(Ordering::Acquire);
+        if pci.is_null() {
+            return NONE;
+        }
+        let mut irq_io = IrqTopIo(pci);
+        if matches!(legacy_hal::maxwell_irq::maxwell_irq_top(&mut irq_io), Ok(true)) {
+            WAKE_THREAD
+        } else {
+            NONE
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn maxwell_irq_thread_cb(ctx: *mut c_void, _vector: u32) {
+    unsafe {
+        if ctx.is_null() {
+            return;
+        }
+        let mctx = &*ctx.cast::<MaxwellIrqContext>();
+        if !mctx.armed.load(Ordering::Acquire) || mctx.stuck.load(Ordering::Acquire) {
+            return;
+        }
+        let pci = mctx.pci.load(Ordering::Acquire);
+        if pci.is_null() {
+            return;
+        }
+        let pbdma_mask = mctx.pbdma_mask.load(Ordering::Acquire);
+        let mut io = IrqCheckedIo(pci, None);
+        let res = legacy_hal::maxwell_irq::maxwell_irq_drain_pbdma(
+            &mut io,
+            pbdma_mask,
+            64,
+            |ev| match ev {
+                legacy_hal::maxwell_irq::MaxwellIrqEvent::SwMethod { method0, data0, .. } => {
+                    if mctx.sw_logged.fetch_add(1, Ordering::Relaxed) < 8 {
+                        nv_rs_bringup_note(pci, 0x4c47_0086, method0);
+                        nv_rs_bringup_note(pci, 0x4c47_0087, data0);
+                    }
+                }
+                legacy_hal::maxwell_irq::MaxwellIrqEvent::OtherPbdma { intr0, intr1, .. } => {
+                    if mctx.err_logged.fetch_add(1, Ordering::Relaxed) < 4 {
+                        nv_rs_bringup_note(pci, 0x4c47_0088, intr0);
+                        if intr1 != 0 {
+                            nv_rs_bringup_note(pci, 0x4c47_008a, intr1);
+                        }
+                    }
+                }
+            },
+        );
+        match res {
+            Ok(outcome) if outcome.remaining_pmc0 == 0 => {
+                if mctx.armed.load(Ordering::SeqCst) {
+                    let mut top_io = IrqTopIo(pci);
+                    let _ = legacy_hal::maxwell_irq::maxwell_irq_unmask(&mut top_io);
+                }
+                if !mctx.armed.load(Ordering::SeqCst) {
+                    let mut top_io = IrqTopIo(pci);
+                    let _ = legacy_hal::maxwell_irq::maxwell_irq_mask(&mut top_io);
+                }
+            }
+            Ok(outcome) => {
+                let mut top_io = IrqTopIo(pci);
+                let _ = legacy_hal::maxwell_irq::maxwell_irq_mask(&mut top_io);
+                mctx.stuck.store(true, Ordering::SeqCst);
+                mctx.armed.store(false, Ordering::SeqCst);
+                nv_rs_bringup_note(pci, 0x4c47_0089, outcome.remaining_pmc0);
+            }
+            Err(err) => {
+                let mut top_io = IrqTopIo(pci);
+                let _ = legacy_hal::maxwell_irq::maxwell_irq_mask(&mut top_io);
+                mctx.stuck.store(true, Ordering::SeqCst);
+                mctx.armed.store(false, Ordering::SeqCst);
+                nv_rs_bringup_note(pci, 0x4c47_0089, err.0);
+            }
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static MAXWELL_IRQ_OPS: IrqCallbacks = IrqCallbacks {
+    mask: maxwell_irq_mask_cb,
+    unmask: maxwell_irq_unmask_cb,
+    top: maxwell_irq_top_cb,
+    thread: maxwell_irq_thread_cb,
 };
 
 const NOTE_GOLDEN: u32 = 0x474f_0001;
@@ -2372,6 +2547,8 @@ pub struct LiveEngine {
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
     pub bound_irq_gen: u64,
+    pub maxwell_irq: *mut c_void,
+    pub maxwell_saved_pfifo_en: u32,
     /// Slot index in `LIVE_IRQ_CONTEXTS` (`0..MAX_LIVE_GPUS`), or `u8::MAX` for standalone test engines.
     irq_ctx_slot: u8,
     /// Monotonic activation generation bumped on every `activate` / `deactivate` so
@@ -2654,6 +2831,8 @@ impl LiveEngine {
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
+            maxwell_irq: core::ptr::null_mut(),
+            maxwell_saved_pfifo_en: u32::MAX,
             irq_ctx_slot: u8::MAX,
             runtime_gen: 0,
             scrub_ce: ScrubCeState::empty(),
@@ -9198,6 +9377,7 @@ impl LiveEngine {
             || self.has_bar1_pinned_vram()
             || self.fault_ring.off_unconfirmed()
             || self.maxwell_flush.is_some()
+            || !self.maxwell_irq.is_null()
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -9207,6 +9387,7 @@ impl LiveEngine {
             && !self.has_bar1_pinned_vram()
             && !self.fault_ring.off_unconfirmed()
             && self.maxwell_flush.is_none()
+            && self.maxwell_irq.is_null()
         {
             return true;
         }
@@ -9230,6 +9411,7 @@ impl LiveEngine {
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
         self.disable_replayable_fault_buffer();
         self.disarm_pgraph_irq();
+        self.disarm_maxwell_irq();
         let mut runlist_clean = self.used_runlists == 0 || (self.active && !self.pci.is_null());
         let mut scheduler_clean = true;
         let mut channels_clean = self.tracked_channels.is_empty();
@@ -9437,6 +9619,7 @@ impl LiveEngine {
             self.bar2_hidden_next = 0;
         }
         self.disarm_pgraph_irq();
+        self.disarm_maxwell_irq();
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
         // on a second `nv_rs_irq_bind()` for the same handle (`arm_pgraph_irq` compares
@@ -10768,7 +10951,118 @@ impl LiveEngine {
         }
         self.active = true;
         self.start_pex_util_counters();
+        self.arm_maxwell_irq(profile.id);
         Ok(())
+    }
+
+    #[inline(never)]
+    fn arm_maxwell_irq(&mut self, chip: ChipId) {
+        #[cfg(nv_rs_edu_guest)]
+        let _ = chip;
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            use legacy_hal::maxwell_irq::{
+                maxwell_pbdma_mask, MAXWELL_PFIFO_CFG0, MAXWELL_PFIFO_INTR_0_PBDMA_INTR,
+                MAXWELL_PFIFO_INTR_EN_0,
+            };
+            if !chip.is_maxwell()
+                || !self.active
+                || self.pci.is_null()
+                || !unsafe { nv_rs_live_pci_irq() }
+                || !self.maxwell_irq.is_null()
+            {
+                return;
+            }
+            let Some(mctx) = MAXWELL_IRQ_CONTEXTS.get(usize::from(self.irq_ctx_slot)) else {
+                return;
+            };
+            let cfg0 = if chip.is_maxwell_gen1() {
+                None
+            } else {
+                self.read_pci_checked(u64::from(MAXWELL_PFIFO_CFG0))
+            };
+            let pbdma_mask = maxwell_pbdma_mask(chip, cfg0);
+            if pbdma_mask == 0 {
+                return;
+            }
+            let saved_en = self.rd32(u64::from(MAXWELL_PFIFO_INTR_EN_0));
+            if saved_en == u32::MAX {
+                return;
+            }
+            self.maxwell_saved_pfifo_en = saved_en;
+            self.wr32(
+                u64::from(MAXWELL_PFIFO_INTR_EN_0),
+                saved_en | MAXWELL_PFIFO_INTR_0_PBDMA_INTR,
+            );
+            mctx.pbdma_mask.store(pbdma_mask, Ordering::Release);
+            mctx.armed.store(false, Ordering::Release);
+            mctx.stuck.store(false, Ordering::Release);
+            mctx.sw_logged.store(0, Ordering::Release);
+            mctx.err_logged.store(0, Ordering::Release);
+            mctx.pci.store(self.pci, Ordering::Release);
+            let ctx_ptr = (mctx as *const MaxwellIrqContext)
+                .cast_mut()
+                .cast::<c_void>();
+            let mut irq = core::ptr::null_mut();
+            let rc = unsafe {
+                nv_rs_irq_prepare(self.pci, MSI | INTX, 1, &MAXWELL_IRQ_OPS, ctx_ptr, &mut irq)
+            };
+            if rc != 0 || irq.is_null() {
+                self.wr32(u64::from(MAXWELL_PFIFO_INTR_EN_0), saved_en);
+                self.maxwell_saved_pfifo_en = u32::MAX;
+                mctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0085, rc as u32) };
+                return;
+            }
+            let arm_rc = unsafe { nv_rs_irq_arm(irq) };
+            if arm_rc != 0 {
+                let _ = unsafe { nv_rs_irq_close(irq) };
+                self.wr32(u64::from(MAXWELL_PFIFO_INTR_EN_0), saved_en);
+                self.maxwell_saved_pfifo_en = u32::MAX;
+                mctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0085, arm_rc as u32) };
+                return;
+            }
+            self.maxwell_irq = irq;
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0085, 0) };
+        }
+    }
+
+    #[inline(never)]
+    fn disarm_maxwell_irq(&mut self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            use legacy_hal::maxwell_irq::{MAXWELL_PFIFO_INTR_EN_0, MAXWELL_PMC_INTR_EN_0};
+            if self.maxwell_irq.is_null() {
+                return;
+            }
+            let irq = self.maxwell_irq;
+            let hw_live = !self.pci.is_null() && !unsafe { nv_rs_pci_is_removed(self.pci) };
+            let rc = if hw_live {
+                unsafe { nv_rs_irq_close(irq) }
+            } else {
+                unsafe { nv_rs_irq_close_lost(irq) }
+            };
+            if rc == 0 {
+                self.maxwell_irq = core::ptr::null_mut();
+                if hw_live {
+                    if self.maxwell_saved_pfifo_en != u32::MAX {
+                        self.wr32(
+                            u64::from(MAXWELL_PFIFO_INTR_EN_0),
+                            self.maxwell_saved_pfifo_en,
+                        );
+                    }
+                    self.wr32(u64::from(MAXWELL_PMC_INTR_EN_0), 0);
+                    let _ = self.rd32(u64::from(MAXWELL_PMC_INTR_EN_0));
+                }
+                self.maxwell_saved_pfifo_en = u32::MAX;
+                if let Some(mctx) = MAXWELL_IRQ_CONTEXTS.get(usize::from(self.irq_ctx_slot)) {
+                    mctx.armed.store(false, Ordering::Release);
+                    mctx.stuck.store(false, Ordering::Release);
+                    mctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+                }
+            }
+        }
     }
 
     /// Lets the PCIe throughput counters run. A failure does not stop the activation: `0x20801819` then answers

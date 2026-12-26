@@ -874,6 +874,51 @@ static unsigned int gm107_gddr5_profile = 0;
 module_param(gm107_gddr5_profile, uint, 0444);
 MODULE_PARM_DESC(gm107_gddr5_profile, "Opt-in Quadro K2200 (10de:13ba/10de:1097) GDDR5 live sub-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=tight, 3=aggressive; tRFC untouched, restored on teardown)");
 u32 nv_rs_gm107_gddr5_profile(void) { return gm107_gddr5_profile; }
+static size_t nv_rs_copy_param_map(const char *src, size_t src_cap, u8 *out, size_t cap)
+{
+    size_t n;
+    size_t i;
+    if (!out || !cap)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(src, src_cap);
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)src[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+static char gm107_gpc_n_map[256] = "";
+module_param_string(gm107_gpc_n_map, gm107_gpc_n_map, sizeof(gm107_gpc_n_map), 0644);
+MODULE_PARM_DESC(gm107_gpc_n_map, "Optional per-PCI-BDF GM107 (Quadro K2200) GPCPLL N overrides, e.g. '0000:04:00.0=44,0000:17:00.0=50' (0=fallback to global/VF)");
+size_t nv_rs_gm107_gpc_n_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_map(gm107_gpc_n_map, sizeof(gm107_gpc_n_map), out, cap);
+}
+static char gm107_dram_n2_map[256] = "";
+module_param_string(gm107_dram_n2_map, gm107_dram_n2_map, sizeof(gm107_dram_n2_map), 0644);
+MODULE_PARM_DESC(gm107_dram_n2_map, "Optional per-PCI-BDF GM107 (Quadro K2200) DRAMPLL N2 overrides, e.g. '0000:04:00.0=24,0000:65:00.0=31' (0=fallback to global/VF)");
+size_t nv_rs_gm107_dram_n2_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_map(gm107_dram_n2_map, sizeof(gm107_dram_n2_map), out, cap);
+}
+static char gm107_vid_duty_map[256] = "";
+module_param_string(gm107_vid_duty_map, gm107_vid_duty_map, sizeof(gm107_vid_duty_map), 0644);
+MODULE_PARM_DESC(gm107_vid_duty_map, "Optional per-PCI-BDF GM107 (Quadro K2200) THERM_VID1_PWM duty overrides, e.g. '0000:04:00.0=85,0000:17:00.0=96' (0=fallback to global/VF)");
+size_t nv_rs_gm107_vid_duty_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_map(gm107_vid_duty_map, sizeof(gm107_vid_duty_map), out, cap);
+}
+static char gm107_gddr5_profile_map[256] = "";
+module_param_string(gm107_gddr5_profile_map, gm107_gddr5_profile_map, sizeof(gm107_gddr5_profile_map), 0644);
+MODULE_PARM_DESC(gm107_gddr5_profile_map, "Optional per-PCI-BDF GM107 (Quadro K2200) GDDR5 sub-timing profile overrides (0..3, e.g. '0000:04:00.0=0,0000:17:00.0=1')");
+size_t nv_rs_gm107_gddr5_profile_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_map(gm107_gddr5_profile_map, sizeof(gm107_gddr5_profile_map), out, cap);
+}
 static char gddr5x_timing_map[256] = "";
 module_param_string(gddr5x_timing_map, gddr5x_timing_map, sizeof(gddr5x_timing_map), 0644);
 MODULE_PARM_DESC(gddr5x_timing_map, "Optional per-PCI-BDF Pascal GDDR5X timing profile overrides, e.g. '0000:01:00.0=1,02:00.0=0' (runtime-writable via sysfs, #171)");

@@ -12,6 +12,8 @@ pub enum GpuFamily {
     Gp100,
     /// GA100 (A100 / CMP 170HX).
     Ga100,
+    /// GM107 (Quadro K2200).
+    Gm107,
     /// Any other NVIDIA GPU bound to `nvidia_rs` (inventoried without clock overrides).
     Other,
 }
@@ -23,6 +25,7 @@ impl GpuFamily {
             0x1d81 | 0x1db1..=0x1db8 | 0x1dba | 0x1df0 | 0x1df2 | 0x1df5 | 0x1df6 => Self::Gv100,
             0x15f7..=0x15f9 => Self::Gp100,
             0x20b0 | 0x20b2 | 0x20b5 | 0x20b9 => Self::Ga100,
+            0x13ba => Self::Gm107,
             _ => Self::Other,
         }
     }
@@ -32,6 +35,7 @@ impl GpuFamily {
             Self::Gv100 => "gv100",
             Self::Gp100 => "gp100",
             Self::Ga100 => "ga100",
+            Self::Gm107 => "gm107",
             Self::Other => "other",
         }
     }
@@ -41,6 +45,7 @@ impl GpuFamily {
             "gv100" => Some(Self::Gv100),
             "gp100" => Some(Self::Gp100),
             "ga100" => Some(Self::Ga100),
+            "gm107" => Some(Self::Gm107),
             "other" => Some(Self::Other),
             _ => None,
         }
@@ -64,6 +69,7 @@ impl GpuFamily {
             Self::Gv100 => &[82, 78, 74, 70, 67, 65],
             Self::Gp100 => &[66, 62, 58, 55, 53],
             Self::Ga100 => &[80, 76, 72, 70, 67, 64],
+            Self::Gm107 => &[31, 29, 26, 24],
             Self::Other => &[],
         }
     }
@@ -74,6 +80,7 @@ impl GpuFamily {
             Self::Gv100 => 65,
             Self::Gp100 => 53,
             Self::Ga100 => 64,
+            Self::Gm107 => 24,
             Self::Other => 0,
         }
     }
@@ -84,6 +91,7 @@ impl GpuFamily {
             Self::Gv100 => Some("v100_hbm_ndiv_map"),
             Self::Gp100 => Some("p100_hbm_ndiv_map"),
             Self::Ga100 => Some("ga100_hbm_ndiv_map"),
+            Self::Gm107 => Some("gm107_dram_n2_map"),
             Self::Other => None,
         }
     }
@@ -94,6 +102,7 @@ impl GpuFamily {
             Self::Gv100 => Some("v100_hbm_ndiv"),
             Self::Gp100 => Some("p100_hbm_ndiv"),
             Self::Ga100 => Some("ga100_hbm_ndiv"),
+            Self::Gm107 => Some("gm107_dram_n2"),
             Self::Other => None,
         }
     }
@@ -105,6 +114,7 @@ impl GpuFamily {
         match self {
             Self::Gv100 if pmu_volt_enabled => &[190, 184, 180, 172],
             Self::Gv100 => &[172],
+            Self::Gm107 => &[54, 52, 50, 48, 44],
             _ => &[],
         }
     }
@@ -113,6 +123,7 @@ impl GpuFamily {
     pub const fn safe_gpc_ndiv(self) -> u16 {
         match self {
             Self::Gv100 => 172,
+            Self::Gm107 => 44,
             _ => 0,
         }
     }
@@ -121,23 +132,26 @@ impl GpuFamily {
     pub const fn gpc_map_param(self) -> Option<&'static str> {
         match self {
             Self::Gv100 => Some("v100_p0_gpc_ndiv_map"),
+            Self::Gm107 => Some("gm107_gpc_n_map"),
             _ => None,
         }
     }
 
-    /// Converts an HBM NDIV to approximate MHz for display/logging.
+    /// Converts an HBM/DRAM NDIV to approximate MHz for display/logging.
     pub const fn hbm_ndiv_to_mhz(self, ndiv: u16) -> f32 {
         match self {
             Self::Gv100 | Self::Gp100 => (ndiv as f32) * 13.5,
             Self::Ga100 => (ndiv as f32) * 27.0,
+            Self::Gm107 => (ndiv as f32) * 104.4,
             Self::Other => 0.0,
         }
     }
 
-    /// Converts a GV100 GPC NDIV to MHz (`7.5 MHz` per step).
+    /// Converts a GPC NDIV/N multiplier to approximate MHz.
     pub const fn gpc_ndiv_to_mhz(self, ndiv: u16) -> f32 {
         match self {
             Self::Gv100 => (ndiv as f32) * 7.5,
+            Self::Gm107 => (ndiv as f32) * 25.6,
             _ => 0.0,
         }
     }
@@ -448,9 +462,19 @@ mod tests {
         );
         assert_eq!(normalize_bdf("bad"), None);
         assert_eq!(GpuFamily::from_pci_device(0x1db5), GpuFamily::Gv100);
+        assert_eq!(GpuFamily::from_pci_device(0x13ba), GpuFamily::Gm107);
         assert!(GpuFamily::Gv100.supports_live_calibration());
         assert!(!GpuFamily::Gp100.supports_live_calibration());
         assert!(!GpuFamily::Ga100.supports_live_calibration());
+        assert!(!GpuFamily::Gm107.supports_live_calibration());
+        assert_eq!(GpuFamily::Gm107.as_str(), "gm107");
+        assert_eq!(GpuFamily::try_parse("gm107"), Some(GpuFamily::Gm107));
+        assert_eq!(GpuFamily::Gm107.stock_hbm_ndiv(), 24);
+        assert_eq!(GpuFamily::Gm107.hbm_ladder(), &[31, 29, 26, 24]);
+        assert_eq!(GpuFamily::Gm107.safe_gpc_ndiv(), 44);
+        assert_eq!(GpuFamily::Gm107.gpc_ladder(false), &[54, 52, 50, 48, 44]);
+        assert_eq!(GpuFamily::Gm107.hbm_map_param(), Some("gm107_dram_n2_map"));
+        assert_eq!(GpuFamily::Gm107.gpc_map_param(), Some("gm107_gpc_n_map"));
         assert_eq!(GpuFamily::Ga100.stock_hbm_ndiv(), 64);
         assert_eq!(GpuFamily::Ga100.hbm_ladder(), &[80, 76, 72, 70, 67, 64]);
         assert_eq!(GpuFamily::Gp100.stock_hbm_ndiv(), 53);

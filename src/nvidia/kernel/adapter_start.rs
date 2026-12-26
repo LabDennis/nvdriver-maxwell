@@ -113,6 +113,14 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_gddr5_profile() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_gpc_n_map_copy(out: *mut u8, cap: usize) -> usize;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_dram_n2_map_copy(out: *mut u8, cap: usize) -> usize;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_vid_duty_map_copy(out: *mut u8, cap: usize) -> usize;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_gddr5_profile_map_copy(out: *mut u8, cap: usize) -> usize;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gpu_module_init_committed() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gpu_module_get() -> bool;
@@ -3501,11 +3509,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::Off
     };
     #[cfg(not(nv_rs_edu_guest))]
+    let gm107_gddr5_override = if profile.id == ChipId::Gm107 {
+        gm107_bdf_param_override(pci, nv_rs_gm107_gddr5_profile_map_copy)
+    } else {
+        None
+    };
+    #[cfg(not(nv_rs_edu_guest))]
     let mut gm107_gddr5_profile = if profile.id == ChipId::Gm107 {
-        nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::from_param(unsafe {
-            nv_rs_gm107_gddr5_profile()
-        })
-        .ok_or(-22)?
+        let raw = gm107_gddr5_override.unwrap_or_else(|| unsafe { nv_rs_gm107_gddr5_profile() });
+        nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::from_param(raw).ok_or(-22)?
     } else {
         nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
     };
@@ -3820,9 +3832,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let pci_subsystem_id = nv_rs_core::gpu::gm107_p0_boost::K2200_SUBSYSTEM_ID;
         let vf_curve = gm107_k2200_probe_vf_curve(pci, &mut guard);
         let auto_boost = unsafe { nv_rs_gm107_boost() };
-        let raw_gpc_n = unsafe { nv_rs_gm107_gpc_n() };
-        let raw_dram_n2 = unsafe { nv_rs_gm107_dram_n2() };
-        let raw_duty = unsafe { nv_rs_gm107_vid_duty() };
+        let raw_gpc_n = gm107_bdf_param_override(pci, nv_rs_gm107_gpc_n_map_copy)
+            .unwrap_or_else(|| unsafe { nv_rs_gm107_gpc_n() });
+        let raw_dram_n2 = gm107_bdf_param_override(pci, nv_rs_gm107_dram_n2_map_copy)
+            .unwrap_or_else(|| unsafe { nv_rs_gm107_dram_n2() });
+        let raw_duty = gm107_bdf_param_override(pci, nv_rs_gm107_vid_duty_map_copy)
+            .unwrap_or_else(|| unsafe { nv_rs_gm107_vid_duty() });
         let raw_ref_n1 = unsafe { nv_rs_gm107_ref_n1() };
         let gpc_n = if raw_gpc_n != 0 {
             raw_gpc_n
@@ -3850,6 +3865,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget::K2200_STOCK_P0.pwm_duty
         };
         if let Some(c) = vf_curve
+            && gm107_gddr5_override.is_none()
             && unsafe { nv_rs_gm107_gddr5_profile() } == 0
         {
             gm107_gddr5_profile =
@@ -7757,6 +7773,31 @@ impl Gm107K2200Gov {
             saved_idle_pcie_gen: None,
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_bdf_param_override(
+    pci: *mut core::ffi::c_void,
+    copy_fn: unsafe extern "C" fn(*mut u8, usize) -> usize,
+) -> Option<u32> {
+    let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    // SAFETY: `copy_fn` writes at most 256 initialized bytes into `map_buf`.
+    let map_len = unsafe { copy_fn(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+    if map_len == 0 {
+        return None;
+    }
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    // SAFETY: `pci` is a live leased PCI device handle.
+    if !unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        return None;
+    }
+    // SAFETY: `copy_fn` initialized the first `map_len` bytes of `map_buf`.
+    let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+    nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(map_slice, dom, bus, dev, func)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

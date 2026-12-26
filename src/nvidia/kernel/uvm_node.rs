@@ -565,6 +565,15 @@ struct PendingOrphanClear {
 
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
 /// version 3 (`v3`) a PDE4 page is the root.
+/// Tracked dynamic BAR1 mapping cookie held for a high-VRAM direct-BAR1 peer range.
+#[derive(Clone, Copy)]
+struct DirectBar1DynCookie {
+    va_base: u64,
+    va_len: u64,
+    owner_gpu: u32,
+    cookie: u64,
+}
+
 struct SysmemPageTree {
     active: bool,
     v3: bool,
@@ -660,8 +669,8 @@ struct SysmemPageTree {
     tlb_flush_needed: bool,
     /// Peer GPUs for which this tree retains a direct-BAR1 P2P reference until `destroy()`.
     direct_bar1_peers: [u32; 8],
-    /// Dynamic BAR1 cookies `(owner_gpu, cookie)` retained for high-VRAM peer mappings until `destroy()`.
-    direct_bar1_dyn_cookies: KernelVec<(u32, u64)>,
+    /// Dynamic BAR1 cookies held for high-VRAM peer mappings (released on confirmed unmap or `destroy()`).
+    direct_bar1_dyn_cookies: KernelVec<DirectBar1DynCookie>,
 }
 
 impl SysmemPageTree {
@@ -1272,8 +1281,8 @@ impl SysmemPageTree {
         self.unmapped_lost = false;
         self.has_pending_splits = false;
         #[cfg(not(nv_rs_edu_guest))]
-        for &(owner_gpu, cookie) in self.direct_bar1_dyn_cookies.as_slice() {
-            rmapi_node::bar1_dynamic_unmap(owner_gpu, cookie);
+        for entry in self.direct_bar1_dyn_cookies.as_slice() {
+            rmapi_node::bar1_dynamic_unmap(entry.owner_gpu, entry.cookie);
         }
         self.direct_bar1_dyn_cookies.clear_and_free();
         #[cfg(not(nv_rs_edu_guest))]
@@ -5949,7 +5958,7 @@ impl Backend for KernelUvmBackend {
             #[cfg(not(nv_rs_edu_guest))]
             let mut retained_direct_bar1 = false;
             #[cfg(not(nv_rs_edu_guest))]
-            let mut new_dyn_cookies: KernelVec<(u32, u64)> = KernelVec::new();
+            let mut new_dyn_cookies: KernelVec<DirectBar1DynCookie> = KernelVec::new();
             #[cfg(not(nv_rs_edu_guest))]
             let mut dyn_buses: KernelVec<(u64, u64, u64)> = KernelVec::new();
             // Preflight all segments before writing any PTE: reject unaligned segments and
@@ -5980,7 +5989,10 @@ impl Backend for KernelUvmBackend {
                                 let direct_only = !has_nvlink
                                     && (rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
                                         || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
-                                        || rmapi_node::direct_bar1_p2p_requested()
+                                        || rmapi_node::pcie_direct_bar1_allowed(
+                                            tree.gpu_id,
+                                            mem_gpu_id,
+                                        )
                                         || rmapi_node::has_translating_iommu(tree.gpu_id)
                                         || rmapi_node::has_translating_iommu(mem_gpu_id)
                                         || rmapi_node::has_direct_bar1_slot(
@@ -6037,7 +6049,15 @@ impl Backend for KernelUvmBackend {
                                             rmapi_node::bar1_dynamic_unmap(mem_gpu_id, cookie);
                                             return Err(status::NOT_SUPPORTED);
                                         };
-                                        if new_dyn_cookies.push((mem_gpu_id, cookie)).is_none() {
+                                        if new_dyn_cookies
+                                            .push(DirectBar1DynCookie {
+                                                va_base: base + cur,
+                                                va_len: seg_len,
+                                                owner_gpu: mem_gpu_id,
+                                                cookie,
+                                            })
+                                            .is_none()
+                                        {
                                             rmapi_node::bar1_dynamic_unmap(mem_gpu_id, cookie);
                                             return Err(status::NO_MEMORY);
                                         }
@@ -6086,8 +6106,8 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = preflight {
                 #[cfg(not(nv_rs_edu_guest))]
                 {
-                    for &(owner_gpu, cookie) in new_dyn_cookies.as_slice() {
-                        rmapi_node::bar1_dynamic_unmap(owner_gpu, cookie);
+                    for entry in new_dyn_cookies.as_slice() {
+                        rmapi_node::bar1_dynamic_unmap(entry.owner_gpu, entry.cookie);
                     }
                     new_dyn_cookies.clear_and_free();
                     dyn_buses.clear_and_free();
@@ -6105,8 +6125,8 @@ impl Backend for KernelUvmBackend {
             if detached && let Err(st) = tree.flush_tlb_or_latch() {
                 #[cfg(not(nv_rs_edu_guest))]
                 {
-                    for &(owner_gpu, cookie) in new_dyn_cookies.as_slice() {
-                        rmapi_node::bar1_dynamic_unmap(owner_gpu, cookie);
+                    for entry in new_dyn_cookies.as_slice() {
+                        rmapi_node::bar1_dynamic_unmap(entry.owner_gpu, entry.cookie);
                     }
                     new_dyn_cookies.clear_and_free();
                     dyn_buses.clear_and_free();
@@ -6193,8 +6213,8 @@ impl Backend for KernelUvmBackend {
                 let rollback_ok =
                     final_st != status::OK && !tree.tlb_rollback_pending && !tree.clear_refused;
                 if rollback_ok {
-                    for &(owner_gpu, cookie) in new_dyn_cookies.as_slice() {
-                        rmapi_node::bar1_dynamic_unmap(owner_gpu, cookie);
+                    for entry in new_dyn_cookies.as_slice() {
+                        rmapi_node::bar1_dynamic_unmap(entry.owner_gpu, entry.cookie);
                     }
                     if retained_direct_bar1 {
                         unsafe {
@@ -6202,8 +6222,8 @@ impl Backend for KernelUvmBackend {
                         }
                     }
                 } else {
-                    for &(owner_gpu, cookie) in new_dyn_cookies.as_slice() {
-                        let _ = tree.direct_bar1_dyn_cookies.push((owner_gpu, cookie));
+                    for &entry in new_dyn_cookies.as_slice() {
+                        let _ = tree.direct_bar1_dyn_cookies.push(entry);
                     }
                     if retained_direct_bar1
                         && let Some(slot) = tree.direct_bar1_peers.iter_mut().find(|s| **s == 0)
@@ -6442,6 +6462,22 @@ impl Backend for KernelUvmBackend {
             }
             if let Err(st) = flushed {
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(st));
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some(unmap_end) = base.checked_add(length) {
+                tree.direct_bar1_dyn_cookies.retain(|entry| {
+                    let inside = entry.va_base >= base
+                        && entry
+                            .va_base
+                            .checked_add(entry.va_len)
+                            .is_some_and(|e| e <= unmap_end);
+                    if inside {
+                        rmapi_node::bar1_dynamic_unmap(entry.owner_gpu, entry.cookie);
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
         Ok(UnmapOutcome::Ok)

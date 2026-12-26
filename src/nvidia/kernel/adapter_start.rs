@@ -51,6 +51,10 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_gpc_n() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_xbar_n() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_sys_n() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_vid_duty() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_dram_n2() -> u32;
@@ -3840,12 +3844,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             u32::from(nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget::STOCK_P0.ref_n1)
         };
         let sdm = if gpc_n == 39 { 0x0du8 } else { 0x00u8 };
+        let raw_xbar_n = unsafe { nv_rs_gm107_xbar_n() };
+        let xbar_coeff = if (60..=92).contains(&raw_xbar_n) {
+            0x0001_001d | (raw_xbar_n << 8)
+        } else {
+            0x0001_4a1d
+        };
+        let raw_sys_n = unsafe { nv_rs_gm107_sys_n() };
+        let sys_coeff = if (60..=92).contains(&raw_sys_n) {
+            0x0001_001f | (raw_sys_n << 8)
+        } else {
+            0x0001_481f
+        };
         let core_target = nv_rs_core::gpu::gm107_p0_boost::Gm107BoardTarget {
             pwm_duty: duty,
             gpc_n,
             gpc_sdm: sdm,
-            xbar_coeff: 0x0001_4a1d,
-            sys_coeff: 0x0001_481f,
+            xbar_coeff,
+            sys_coeff,
         };
         let mclk_target = nv_rs_core::gpu::gm107_mclk_boost::Gm107MclkTarget {
             ref_n1: ref_n1.min(u8::MAX as u32) as u8,

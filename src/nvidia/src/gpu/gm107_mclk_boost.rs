@@ -121,7 +121,7 @@ const K2200_RAMCFG_STRAP: u32 = 4;
 const REF_N1_MIN: u8 = 54;
 const REF_N1_MAX: u8 = 58;
 const DRAM_N2_MIN: u8 = 24;
-const DRAM_N2_MAX: u8 = 28;
+const DRAM_N2_MAX: u8 = 32;
 const K2200_P0_REF_SSD0_HI: u32 = 0x1000_0000;
 const K2200_P0_REF_SSD1: u32 = 0x0894_1000;
 
@@ -2081,7 +2081,7 @@ mod tests {
                 K2200_SUBSYSTEM_ID,
                 Gm107MclkTarget {
                     ref_n1: 57,
-                    dram_n2: 29
+                    dram_n2: 33
                 },
                 &mut saved,
                 |_| {}

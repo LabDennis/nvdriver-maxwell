@@ -631,13 +631,21 @@ static unsigned int gm107_gpc_n = 0;
 module_param(gm107_gpc_n, uint, 0444);
 MODULE_PARM_DESC(gm107_gpc_n, "Opt-in GM107 (Quadro K2200) GPCPLL N multiplier override (0=disabled, 36..56)");
 u32 nv_rs_gm107_gpc_n(void) { return READ_ONCE(gm107_gpc_n); }
+static unsigned int gm107_xbar_n = 0;
+module_param(gm107_xbar_n, uint, 0444);
+MODULE_PARM_DESC(gm107_xbar_n, "Opt-in GM107 (Quadro K2200) XBAR (HUBK07) PLL N multiplier override (0=stock 74, 60..92)");
+u32 nv_rs_gm107_xbar_n(void) { return READ_ONCE(gm107_xbar_n); }
+static unsigned int gm107_sys_n = 0;
+module_param(gm107_sys_n, uint, 0444);
+MODULE_PARM_DESC(gm107_sys_n, "Opt-in GM107 (Quadro K2200) SYS (HUBK06) PLL N multiplier override (0=stock 72, 60..92)");
+u32 nv_rs_gm107_sys_n(void) { return READ_ONCE(gm107_sys_n); }
 static unsigned int gm107_vid_duty = 0;
 module_param(gm107_vid_duty, uint, 0444);
-MODULE_PARM_DESC(gm107_vid_duty, "Opt-in GM107 (Quadro K2200) THERM_VID1_PWM duty override (0=default 0x55, 0x38..0x5c)");
+MODULE_PARM_DESC(gm107_vid_duty, "Opt-in GM107 (Quadro K2200) THERM_VID1_PWM duty override (0=default 0x55, 0x38..0x60)");
 u32 nv_rs_gm107_vid_duty(void) { return READ_ONCE(gm107_vid_duty); }
 static unsigned int gm107_dram_n2 = 0;
 module_param(gm107_dram_n2, uint, 0444);
-MODULE_PARM_DESC(gm107_dram_n2, "Opt-in GM107 (Quadro K2200) DRAMPLL N2 multiplier (0=disabled, 24..28 => 2505..2923 MHz)");
+MODULE_PARM_DESC(gm107_dram_n2, "Opt-in GM107 (Quadro K2200) DRAMPLL N2 multiplier (0=disabled, 24..32 => 2505..3340 MHz)");
 u32 nv_rs_gm107_dram_n2(void) { return READ_ONCE(gm107_dram_n2); }
 static unsigned int gm107_ref_n1 = 0;
 module_param(gm107_ref_n1, uint, 0444);
@@ -649,7 +657,7 @@ MODULE_PARM_DESC(gm107_boost, "Auto-enable GM107 (Quadro K2200) Stock-P0 boost &
 bool nv_rs_gm107_boost(void) { return READ_ONCE(gm107_boost); }
 static unsigned int gm107_idle_duty = 0;
 module_param(gm107_idle_duty, uint, 0644);
-MODULE_PARM_DESC(gm107_idle_duty, "Optional GM107 (Quadro K2200) deep-idle PWM duty (0=keep boot duty, 0x28..0x3a)");
+MODULE_PARM_DESC(gm107_idle_duty, "Optional GM107 (Quadro K2200) deep-idle PWM duty (0=keep boot duty, 0x20..0x3a)");
 u32 nv_rs_gm107_idle_duty(void) { return READ_ONCE(gm107_idle_duty); }
 static bool gm107_idle_135mhz = false;
 module_param(gm107_idle_135mhz, bool, 0644);

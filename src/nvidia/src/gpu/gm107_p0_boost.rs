@@ -994,10 +994,10 @@ pub fn restore_gm107_k2200_p0(
 
 /// `GPC2CLK` bypass LDIV value yielding 135 MHz 1x from 1620 MHz SPPLL0 (`1620 * 2 / 12 / 2`).
 pub const K2200_DEEP_IDLE_GPC_DIVIDER: u32 = 0x8120_0a0a;
-/// Minimum safe undervolt idle PWM duty (`0x28` = 850.0 mV on K2200 VBIOS `VOLT v50`).
-pub const K2200_MIN_IDLE_DUTY: u32 = 0x28;
-/// Maximum allowed PWM duty (`0x5c` = 1175.0 mV on K2200 VBIOS `VOLT v50`).
-pub const K2200_MAX_DUTY: u32 = 0x5c;
+/// Minimum safe undervolt idle PWM duty (`0x20` = 800.0 mV on K2200 VBIOS `VOLT v50`, +200 mV above `min_uv` = 600 mV).
+pub const K2200_MIN_IDLE_DUTY: u32 = 0x20;
+/// Maximum allowed PWM duty (`0x60` = 1200.0 mV, exact K2200 VBIOS `VOLT v50` `max_uv`).
+pub const K2200_MAX_DUTY: u32 = 0x60;
 
 /// Alias for K2200 operating points used by the dynamic P8/P0 idle governor.
 pub type Gm107BoardTarget = K2200ClockPoint;

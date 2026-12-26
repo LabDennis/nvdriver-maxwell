@@ -523,6 +523,10 @@ fn map_video_user_hybrid(
         return map_video_scatter_owned(gpu, static_extents.0.as_slice(), descriptor)
             .map(|(address, owner)| (address, 0, owner));
     }
+    if super::bar1_identity_base(gpu) != 0 {
+        return map_video_dynamic_user(gpu, pairs, false, descriptor)
+            .map(|(address, cookie)| (address, cookie, 0));
+    }
     let mut bar1_extents = AutoKernelVec::new();
     let cookie = super::map_hybrid_bar1_pieces(
         &mut super::GpuHybridBar1Ops(gpu),

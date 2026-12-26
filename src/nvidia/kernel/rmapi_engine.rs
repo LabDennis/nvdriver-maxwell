@@ -37,7 +37,7 @@ use nv_rs_core::gpu::thermal_power::{
     ClockPerfTable, FanPolicyState, NvTemp, PowerPolicyState, ThermalPolicyState,
     ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
 };
-use crate::bar1_dynamic_hw::{DynBar1Io, DynamicBar1Hw};
+use crate::bar1_dynamic_hw::{DynBar1Io, DynamicBar1Hw, MaxwellDynBar1Hw};
 use nv_rs_core::mmu::bar1_dynamic::{force_64k_for_aperture, BAR1_MAILBOX_RESERVED};
 #[cfg(test)]
 use nv_rs_core::mmu::bar1_dynamic::{leaf_pte, BAR1_PAGE_4K, BAR1_SPARSE_ENTRY};
@@ -2493,6 +2493,69 @@ fn wait_gv100_mmu_pci(pci: *mut c_void, mask: u32) -> Result<(), NvStatus> {
     Err(status::TIMEOUT)
 }
 
+/// Maxwell MMU v1 hardware I/O adapter for shared [`MaxwellDynBar1Hw`].
+struct MaxwellBar1Io {
+    pci: *mut c_void,
+    live: bool,
+}
+
+impl DynBar1Io for MaxwellBar1Io {
+    fn hw_live(&self) -> bool {
+        self.live
+    }
+
+    fn read64_checked(&self, phys: u64) -> Result<u64, NvStatus> {
+        let entry = pramin_read64_checked_pci(self.pci, phys)?;
+        if LiveEngine::mmu_entry_half_all_ones(entry) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(entry)
+    }
+
+    fn write64_checked(&self, phys: u64, value: u64) -> Result<(), (NvStatus, bool)> {
+        pramin_write_pair_checked_pci(
+            self.pci,
+            (phys, value as u32),
+            (phys + 4, (value >> 32) as u32),
+        )
+    }
+
+    fn alloc_pt_page(&mut self) -> Option<u64> {
+        None
+    }
+
+    fn free_pt_page(&mut self, _phys: u64) {}
+
+    fn invalidate_bar1(&self, pdb: u64) -> Result<(), NvStatus> {
+        invalidate_maxwell_bar1_pci(self.pci, pdb)
+    }
+}
+
+#[inline(never)]
+fn invalidate_maxwell_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus> {
+    if pci.is_null() || pdb == 0 {
+        return Err(status::INVALID_STATE);
+    }
+    wait_gv100_mmu_pci(pci, mmu_v2_pascal::MMU_CTRL_PRI_FIFO_SPACE)?;
+    let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+        pdb_phys: pdb,
+        pdb_is_sysmem: false,
+        all_va: true,
+        all_pdb: false,
+        hubtlb_only: true,
+        sys_membar: true,
+        ack_type: 1,
+    });
+    for op in &ops[..2] {
+        let MmioOp::Write32 { reg, val } = *op else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        pci_write32_checked(pci, u64::from(reg), val)?;
+    }
+    wait_gv100_mmu_pci(pci, mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY)?;
+    uflush_checked_pci(pci, BUS_FLUSH_REG, 3)
+}
+
 #[inline(never)]
 fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus> {
     if pci.is_null() || pdb == 0 {
@@ -2645,6 +2708,11 @@ pub struct LiveEngine {
     pub bar1_ext_bytes: u64,
     /// Dynamic BAR1 VA allocator & cached MMU v2 PDE0/PT64K/PT4K state (256 MiB BAR1 SKUs).
     dyn_bar1: DynamicBar1Hw,
+    /// Dynamic BAR1 VA allocator & pre-allocated small-PT state for Maxwell MMU v1 hybrid BAR1.
+    maxwell_dyn_bar1: MaxwellDynBar1Hw,
+    /// Dynamic BAR1 cookies retained for `0x57` `MAP_MEMORY_DMA` cross-GPU high-VRAM mappings:
+    /// `(pdb_phys, va, owner_gpu, cookie)`.
+    peer_dyn_bar1_cookies: KernelVec<(u64, u64, u32, u64)>,
     /// GV100 hardware replayable MMU fault buffer ring (`0x100e38..0x100e48`).
     pub fault_ring: ReplayableFaultRing,
     pub fault_ring_phys: u64,
@@ -2899,6 +2967,8 @@ impl LiveEngine {
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
             dyn_bar1: DynamicBar1Hw::new(),
+            maxwell_dyn_bar1: MaxwellDynBar1Hw::new(),
+            peer_dyn_bar1_cookies: KernelVec::new(),
             fault_ring: ReplayableFaultRing::new(),
             fault_ring_phys: 0,
             fault_ring_cpu: core::ptr::null_mut(),
@@ -3038,6 +3108,8 @@ impl LiveEngine {
         self.unresolved_pt_detaches.clear_and_free();
         self.clear_runtime_vecs_preserving_unconfirmed(true, true, true);
         self.dyn_bar1.clear_and_free();
+        self.maxwell_dyn_bar1.clear_and_free();
+        self.peer_dyn_bar1_cookies.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
         self.pending_unmap_invalidation = false;
@@ -8377,6 +8449,8 @@ impl LiveEngine {
     #[inline(never)]
     fn init_dynamic_bar1(&mut self, aperture: u64) -> Result<(), i32> {
         self.dyn_bar1.clear_and_free();
+        self.maxwell_dyn_bar1.clear_and_free();
+        self.peer_dyn_bar1_cookies.clear_and_free();
         if self.pci.is_null() || !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             return Err(-5);
         }
@@ -8397,20 +8471,28 @@ impl LiveEngine {
 
     #[inline]
     pub fn has_dynamic_bar1(&self) -> bool {
-        self.active && self.dyn_bar1.is_active()
+        self.active && (self.dyn_bar1.is_active() || self.maxwell_dyn_bar1.is_active())
     }
 
     /// True when this engine owns any live or unretired-quarantined dynamic BAR1 hardware
     /// translation whose VRAM backing must remain pinned against reallocation and scrubbing.
     #[inline]
     pub fn has_bar1_pinned_vram(&self) -> bool {
-        self.dyn_bar1.has_pinned_vram()
+        self.dyn_bar1.has_pinned_vram() || self.maxwell_dyn_bar1.has_pinned_vram()
     }
 
     /// Retries any deferred dynamic BAR1 hardware unmaps so recovered hardware releases both
     /// BAR1 VA ranges and their retained VRAM backing extents.
     #[inline(never)]
     pub fn retry_bar1_pending_unmaps(&mut self) {
+        if self.maxwell_dyn_bar1.is_active() && !self.maxwell_dyn_bar1.pending_unmap_ops.is_empty() {
+            let io = MaxwellBar1Io {
+                pci: self.pci,
+                live: self.active && !self.pci.is_null(),
+            };
+            self.maxwell_dyn_bar1.retry_pending_unmaps(&io);
+            return;
+        }
         if self.has_dynamic_bar1() && !self.dyn_bar1.pending_unmap_ops.is_empty() {
             let io = Gv100Bar1Io {
                 pci: self.pci,
@@ -8426,15 +8508,20 @@ impl LiveEngine {
 
     /// Visits every VRAM physical range `(base, bytes)` currently referenced by a live or
     /// unretired-quarantined dynamic BAR1 hardware translation on this engine.
-    pub fn visit_bar1_pinned_vram(&self, visit: impl FnMut(u64, u64) -> bool) -> bool {
-        self.dyn_bar1.visit_pinned_vram(visit)
+    pub fn visit_bar1_pinned_vram(&self, mut visit: impl FnMut(u64, u64) -> bool) -> bool {
+        self.dyn_bar1.visit_pinned_vram(&mut visit)
+            && self.maxwell_dyn_bar1.visit_pinned_vram(&mut visit)
     }
 
     pub fn bar1_dynamic_stats(&self) -> Option<(u64, u64)> {
         if !self.active {
             return None;
         }
-        self.dyn_bar1.stats()
+        if self.maxwell_dyn_bar1.is_active() {
+            self.maxwell_dyn_bar1.stats()
+        } else {
+            self.dyn_bar1.stats()
+        }
     }
 
     #[cfg(test)]
@@ -8461,6 +8548,15 @@ impl LiveEngine {
         allow_discontig: bool,
         out_extents: &mut KernelVec<Extent>,
     ) -> Result<u64, NvStatus> {
+        if self.maxwell_dyn_bar1.is_active() {
+            let io = MaxwellBar1Io {
+                pci: self.pci,
+                live: self.active && !self.pci.is_null(),
+            };
+            return self
+                .maxwell_dyn_bar1
+                .map(&io, extents, read_only, allow_discontig, out_extents);
+        }
         let mut io = Gv100Bar1Io {
             pci: self.pci,
             live: self.active && !self.pci.is_null(),
@@ -8478,6 +8574,14 @@ impl LiveEngine {
     /// both hardware re-sparsification and TLB invalidation succeed.
     #[inline(never)]
     pub fn bar1_unmap_dynamic(&mut self, cookie: u64) {
+        if self.maxwell_dyn_bar1.is_active() {
+            let io = MaxwellBar1Io {
+                pci: self.pci,
+                live: self.active && !self.pci.is_null(),
+            };
+            self.maxwell_dyn_bar1.unmap(&io, cookie);
+            return;
+        }
         let io = Gv100Bar1Io {
             pci: self.pci,
             live: self.active && !self.pci.is_null(),
@@ -8493,6 +8597,13 @@ impl LiveEngine {
     /// before `bar1_bringup` tears down `bar1_setup::Space`.
     #[inline(never)]
     fn restore_dynamic_bar1(&mut self) -> Result<(), NvStatus> {
+        if self.maxwell_dyn_bar1.pdb_phys != 0 {
+            let io = MaxwellBar1Io {
+                pci: self.pci,
+                live: !self.pci.is_null(),
+            };
+            return self.maxwell_dyn_bar1.restore(&io);
+        }
         let io = Gv100Bar1Io {
             pci: self.pci,
             live: !self.pci.is_null(),
@@ -10008,6 +10119,20 @@ impl LiveEngine {
         }
     }
 
+    /// Effective peer-DMA-mappable BAR1 window starting at `bar1_identity_base`
+    /// (covers both static 1:1 prefix and dynamic BAR1 on Maxwell hybrid BAR1).
+    pub fn effective_bar1_peer_window_bytes(&self) -> u64 {
+        if self.bar1_identity_base == 0 {
+            0
+        } else if self.maxwell_dyn_bar1.is_active() {
+            self.maxwell_dyn_bar1
+                .aperture_end()
+                .saturating_sub(self.bar1_identity_base)
+        } else {
+            self.effective_bar1_identity_bytes()
+        }
+    }
+
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
     /// `busDestroyMailbox_GP100`/`GV100`).
     #[inline(never)]
@@ -10335,6 +10460,7 @@ impl LiveEngine {
             return Ok(());
         };
         binding.ready = false;
+        self.maxwell_dyn_bar1.clear_and_free();
         self.bar1_identity_base = 0;
         self.bar1_identity_bytes = 0;
         let binding = *binding;
@@ -10803,20 +10929,29 @@ impl LiveEngine {
             }
             _ => true,
         };
-        let (id_base, id_bytes, num_pdes) =
-            mmu_v1::maxwell_bar1_identity_layout(aperture, self.vram_floor, big_128k);
+        let (id_base, id_bytes, dyn_base, dyn_bytes, num_static_pdes, num_dyn_pdes) =
+            mmu_v1::maxwell_bar1_hybrid_layout(aperture, self.vram_floor, big_128k);
         if id_bytes != 0 && Span::VA + bytes > mmu_v1::MAXWELL_BAR1_IDENTITY_BASE {
             return Err(-22);
         }
-        let big_pts_bytes = (num_pdes as u64) * BIG_PT_BYTES;
-        let total_bytes = PDE_BYTES + PT_BYTES + big_pts_bytes + Span::PAGE;
+        let big_shift: u32 = if big_128k { 17 } else { 16 };
+        let big_page: u64 = 1u64 << big_shift;
+        let pde_span: u64 = big_page << 10;
+        let dyn_small_pt_bytes: u64 = if big_128k { 0x4_0000 } else { 0x2_0000 };
+        let big_pts_bytes = (num_static_pdes as u64) * BIG_PT_BYTES;
+        let dyn_pts_bytes = (num_dyn_pdes as u64) * dyn_small_pt_bytes;
+        let total_bytes = PDE_BYTES + PT_BYTES + big_pts_bytes + dyn_pts_bytes + Span::PAGE;
         let table = self.alloc_vram(total_bytes, Span::PAGE).ok_or(-12)?;
         let pde_phys = table;
         let pt_phys = table + PDE_BYTES;
         let big_pts_phys = pt_phys + PT_BYTES;
-        let instance = big_pts_phys + big_pts_bytes;
+        let dyn_pts_phys = big_pts_phys + big_pts_bytes;
+        let instance = dyn_pts_phys + dyn_pts_bytes;
         self.pramin_zero_pascal_checked(pde_phys, 0x1000)?;
         self.pramin_zero_pascal_checked(pt_phys, 0x2000)?;
+        if dyn_pts_bytes != 0 {
+            self.pramin_zero_pascal_checked(dyn_pts_phys, dyn_pts_bytes)?;
+        }
         self.pramin_zero_pascal_checked(instance, Span::PAGE)?;
 
         let start_pte = Span::VA >> 12;
@@ -10831,9 +10966,7 @@ impl LiveEngine {
             self.pramin_write64(pt_phys + (start_pte + page) * 8, pte);
         }
 
-        let big_shift: u32 = if big_128k { 17 } else { 16 };
-        let big_page: u64 = 1u64 << big_shift;
-        let pde_span: u64 = big_page << 10;
+        let mut dyn_small_pts = [0u64; 4];
         if id_bytes != 0 {
             let id_end_va = id_base + id_bytes;
             let first_id_slot = id_base >> big_shift;
@@ -10856,7 +10989,7 @@ impl LiveEngine {
             let pde0 = uvm_mmu_v1::make_pde(Some((big_pts_phys, true)), Some((pt_phys, true)));
             self.pramin_write64(pde_phys, pde0);
 
-            for p in 1..num_pdes {
+            for p in 1..num_static_pdes {
                 let big_pt_p = big_pts_phys + (p as u64) * BIG_PT_BYTES;
                 let pde_va_base = (p as u64) * pde_span;
                 for slot in 0..1024u64 {
@@ -10876,6 +11009,13 @@ impl LiveEngine {
                 let pde = uvm_mmu_v1::make_pde(Some((big_pt_p, true)), None);
                 self.pramin_write64(pde_phys + (p as u64) * 8, pde);
             }
+            for d in 0..num_dyn_pdes {
+                let dyn_pt_p = dyn_pts_phys + (d as u64) * dyn_small_pt_bytes;
+                dyn_small_pts[d] = dyn_pt_p;
+                let pde_idx = num_static_pdes + d;
+                let pde = uvm_mmu_v1::make_pde(None, Some((dyn_pt_p, true)));
+                self.pramin_write64(pde_phys + (pde_idx as u64) * 8, pde);
+            }
         } else {
             let pde = uvm_mmu_v1::make_pde(None, Some((pt_phys, true)));
             self.pramin_write64(pde_phys, pde);
@@ -10883,7 +11023,9 @@ impl LiveEngine {
 
         let pdb_lo = (pde_phys as u32) & !0xfff;
         let pdb_hi = (pde_phys >> 32) as u32;
-        let limit = if id_bytes != 0 {
+        let limit = if dyn_bytes != 0 {
+            dyn_base + dyn_bytes - 1
+        } else if id_bytes != 0 {
             id_base + id_bytes - 1
         } else {
             Span::VA + bytes - 1
@@ -10985,6 +11127,22 @@ impl LiveEngine {
                 self.bar1_identity_base = id_base;
                 self.bar1_identity_bytes = id_bytes;
                 unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0080, (id_bytes >> 20) as u32) };
+                if num_dyn_pdes != 0
+                    && self
+                        .maxwell_dyn_bar1
+                        .init_range(
+                            pde_phys,
+                            big_128k,
+                            dyn_base,
+                            dyn_base + dyn_bytes,
+                            &dyn_small_pts[..num_dyn_pdes],
+                        )
+                        .is_ok()
+                {
+                    unsafe {
+                        nv_rs_bringup_note(self.pci, NOTE_BAR1_DYNAMIC, (dyn_bytes >> 20) as u32)
+                    };
+                }
             } else {
                 self.bar1_identity_base = 0;
                 self.bar1_identity_bytes = 0;
@@ -14236,6 +14394,22 @@ impl LiveEnginePool {
                 }
             }
         }
+        let mut drained_dyn_cookies: KernelVec<(u32, u64)> = KernelVec::new();
+        for eng in self.engines.iter_mut() {
+            if eng.gpu_id == gpu_id {
+                for &(_, _, owner_gpu, cookie) in eng.peer_dyn_bar1_cookies.as_slice() {
+                    let _ = drained_dyn_cookies.push((owner_gpu, cookie));
+                }
+                eng.peer_dyn_bar1_cookies.clear_and_free();
+            }
+        }
+        for &(owner_gpu, cookie) in drained_dyn_cookies.as_slice() {
+            if let Some(owner) = self.by_gpu_mut(owner_gpu) {
+                owner.bar1_unmap_dynamic(cookie);
+            }
+            self.teardown_p2p_mailbox(gpu_id, owner_gpu);
+        }
+        drained_dyn_cookies.clear_and_free();
         for eng in self.engines.iter_mut() {
             if eng.gpu_id == gpu_id && (eng.active || !eng.pci.is_null()) {
                 if !eng.deactivate() {
@@ -15584,10 +15758,54 @@ impl LiveEnginePool {
             return None;
         }
         let end = vram_off.checked_add(len)?;
-        if slot.peer_bar1_dma == 0 || end > slot.peer_bar1_size {
+        if slot.peer_bar1_dma == 0 || end > owner.effective_bar1_identity_bytes() || end > slot.peer_bar1_size {
             return None;
         }
         slot.peer_bar1_dma.checked_add(vram_off)
+    }
+
+    /// Resolves the peer DMA/bus address for a dynamic or static BAR1 VA offset on `owner_gpu`
+    /// (`bar1_va` relative to `owner_gpu`'s BAR1 start, i.e. `[bar1_identity_base, aperture_end)`).
+    pub fn direct_peer_bar1_dma_for_bar1_va(
+        &self,
+        local_gpu: u32,
+        owner_gpu: u32,
+        bar1_va: u64,
+        len: u64,
+    ) -> Option<u64> {
+        let eng = self.by_gpu(local_gpu)?;
+        let owner = self.by_gpu(owner_gpu)?;
+        let slot = eng
+            .p2p_peers
+            .iter()
+            .find(|s| s.remote_gpu_id == owner_gpu && s.refcount > 0 && s.is_direct_bar1)?;
+        let reciprocal = usize::from(slot.remote_peer_id);
+        if reciprocal >= 8 {
+            return None;
+        }
+        let rev = owner.p2p_peers[reciprocal];
+        if rev.remote_gpu_id != local_gpu || rev.refcount == 0 || !rev.is_direct_bar1 {
+            return None;
+        }
+        let rel = bar1_va.checked_sub(owner.bar1_identity_base)?;
+        let end = rel.checked_add(len)?;
+        if slot.peer_bar1_dma == 0 || end > slot.peer_bar1_size {
+            return None;
+        }
+        slot.peer_bar1_dma.checked_add(rel)
+    }
+
+    /// Ensures the bidirectional direct-BAR1 (`dma_map_resource`) peer slot between `gpu_a` and
+    /// `gpu_b` is active without re-entering `LIVE_ENGINES`.
+    #[inline(never)]
+    fn setup_direct_peer_bar1_slot(&mut self, gpu_a: u32, gpu_b: u32) -> bool {
+        let Some((bar0_a, bar1_a, bar0_b, bar1_b)) =
+            (unsafe { crate::rmapi_node::direct_peer_bar_addrs(gpu_a, gpu_b) })
+        else {
+            return false;
+        };
+        self.setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b, true)
+            .is_some()
     }
 
     /// Allocates peer IDs and programs the bidirectional GV100 hardware PCIe P2P Mailbox
@@ -15693,8 +15911,8 @@ impl LiveEnginePool {
         } else if use_direct_bar1 {
             let base_a = self.engines[idx_a].bar1_identity_base;
             let base_b = self.engines[idx_b].bar1_identity_base;
-            len_a = self.engines[idx_a].effective_bar1_identity_bytes();
-            len_b = self.engines[idx_b].effective_bar1_identity_bytes();
+            len_a = self.engines[idx_a].effective_bar1_peer_window_bytes();
+            len_b = self.engines[idx_b].effective_bar1_peer_window_bytes();
             if base_a == 0 || base_b == 0 || len_a == 0 || len_b == 0 {
                 return None;
             }
@@ -16952,7 +17170,28 @@ impl Engine for LiveEnginePool {
             return status::OK;
         }
         if let Some(e) = self.by_gpu_mut(gpu) {
-            return e.unmap_space_checked(gpu, pdb_phys, space_id, va, size, restore_sparse);
+            let st = e.unmap_space_checked(gpu, pdb_phys, space_id, va, size, restore_sparse);
+            let mut release_pair: Option<(u32, u64)> = None;
+            if let Some(pos) = e
+                .peer_dyn_bar1_cookies
+                .as_slice()
+                .iter()
+                .position(|&(p, v, _, _)| p == pdb_phys && v == va)
+            {
+                let last = e.peer_dyn_bar1_cookies.len() - 1;
+                let s = e.peer_dyn_bar1_cookies.as_mut_slice();
+                let (_, _, owner_gpu, cookie) = s[pos];
+                s[pos] = s[last];
+                let _ = e.peer_dyn_bar1_cookies.pop();
+                release_pair = Some((owner_gpu, cookie));
+            }
+            if let Some((owner_gpu, cookie)) = release_pair {
+                if let Some(owner) = self.by_gpu_mut(owner_gpu) {
+                    owner.bar1_unmap_dynamic(cookie);
+                }
+                self.teardown_p2p_mailbox(gpu, owner_gpu);
+            }
+            return st;
         }
         if self.has_retained_recovery(gpu) {
             return status::INVALID_STATE;
@@ -17127,15 +17366,73 @@ impl Engine for LiveEnginePool {
             if size == 0 {
                 return status::OK;
             }
-            let Some(bus) =
+            let mut dyn_cookie: Option<(u32, u64)> = None;
+            let bus = if let Some(b) =
                 (unsafe { crate::rmapi_node::direct_peer_bar1_bus(gpu, phys_gpu, vram_phys, size) })
-            else {
-                return status::NOT_SUPPORTED;
+            {
+                b
+            } else {
+                // High-VRAM fallback via owner's dynamic BAR1 aperture (full 4 GiB).
+                let bar1_va_cookie = self.by_gpu_mut(phys_gpu).and_then(|owner| {
+                    if !owner.has_dynamic_bar1() {
+                        return None;
+                    }
+                    let mut chunks = KernelVec::new();
+                    let res = owner.bar1_map_dynamic(&[(vram_phys, size)], false, false, &mut chunks);
+                    let out = match res {
+                        Ok(cookie) if chunks.len() == 1 => {
+                            Some((chunks.as_slice()[0].base, cookie))
+                        }
+                        Ok(cookie) => {
+                            owner.bar1_unmap_dynamic(cookie);
+                            None
+                        }
+                        Err(_) => None,
+                    };
+                    chunks.clear_and_free();
+                    out
+                });
+                let Some((bar1_va, cookie)) = bar1_va_cookie else {
+                    return status::NOT_SUPPORTED;
+                };
+                if !self.setup_direct_peer_bar1_slot(gpu, phys_gpu) {
+                    if let Some(owner) = self.by_gpu_mut(phys_gpu) {
+                        owner.bar1_unmap_dynamic(cookie);
+                    }
+                    return status::NOT_SUPPORTED;
+                }
+                let Some(b) = self.direct_peer_bar1_dma_for_bar1_va(gpu, phys_gpu, bar1_va, size)
+                else {
+                    if let Some(owner) = self.by_gpu_mut(phys_gpu) {
+                        owner.bar1_unmap_dynamic(cookie);
+                    }
+                    self.teardown_p2p_mailbox(gpu, phys_gpu);
+                    return status::NOT_SUPPORTED;
+                };
+                dyn_cookie = Some((phys_gpu, cookie));
+                b
             };
             let Some(e) = self.by_gpu_mut(gpu) else {
+                if let Some((owner_gpu, cookie)) = dyn_cookie {
+                    if let Some(owner) = self.by_gpu_mut(owner_gpu) {
+                        owner.bar1_unmap_dynamic(cookie);
+                    }
+                    self.teardown_p2p_mailbox(gpu, phys_gpu);
+                }
                 return status::NOT_SUPPORTED;
             };
-            e.map_peer_bar1_in_pdb_full(pdb_phys, va, bus, size, read_only, restore_sparse)
+            let st = e.map_peer_bar1_in_pdb_full(pdb_phys, va, bus, size, read_only, restore_sparse);
+            if st == status::OK {
+                if let Some((owner_gpu, cookie)) = dyn_cookie {
+                    let _ = e.peer_dyn_bar1_cookies.push((pdb_phys, va, owner_gpu, cookie));
+                }
+            } else if let Some((owner_gpu, cookie)) = dyn_cookie {
+                if let Some(owner) = self.by_gpu_mut(owner_gpu) {
+                    owner.bar1_unmap_dynamic(cookie);
+                }
+                self.teardown_p2p_mailbox(gpu, phys_gpu);
+            }
+            st
         }
         #[cfg(nv_rs_edu_guest)]
         {

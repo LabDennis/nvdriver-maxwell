@@ -910,6 +910,60 @@ pub mod mmu_v1 {
         (MAXWELL_BAR1_IDENTITY_BASE, id_bytes, num_pdes)
     }
 
+    /// Maximum number of dynamic BAR1 PDEs managed on Maxwell hybrid BAR1.
+    pub const MAXWELL_BAR1_MAX_DYN_PDES: usize = 4;
+
+    /// Computes `(static_base, static_bytes, dyn_base, dyn_bytes, num_static_pdes, num_dyn_pdes)`
+    /// for Maxwell hybrid static+dynamic BAR1 when PCI BAR1 is smaller than usable VRAM
+    /// (e.g. 256 MiB BAR1 on 4 GiB Quadro K2200).
+    ///
+    /// On 256 MiB BAR1:
+    /// - Static 1:1 VRAM identity covers `[0x0040_0000, 0x0800_0000)` (`124 MiB`, 1 PDE at 128 KiB
+    ///   big pages or 2 PDEs at 64 KiB big pages).
+    /// - Dynamic BAR1 covers `[0x0800_0000, 0x1000_0000)` (`128 MiB`, 1 PDE at 128 KiB or 2 PDEs
+    ///   at 64 KiB), using small-PT-only entries so 4 KiB/64 KiB/2 MiB spans remap cleanly across
+    ///   all 4 GiB VRAM without big/small PDE overlap hazards.
+    ///
+    /// Falls back to pure static 1:1 (`dyn_bytes = 0`) when `aperture >= vram_floor` or
+    /// `aperture < 256 MiB`.
+    pub const fn maxwell_bar1_hybrid_layout(
+        aperture: u64,
+        vram_floor: u64,
+        big_128k: bool,
+    ) -> (u64, u64, u64, u64, usize, usize) {
+        const SPLIT_VA: u64 = 0x0800_0000;
+        if aperture < vram_floor && aperture >= 0x1000_0000 && vram_floor > SPLIT_VA {
+            let big_shift: u32 = if big_128k { 17 } else { 16 };
+            let pde_span = (1u64 << big_shift) << 10;
+            let static_base = MAXWELL_BAR1_IDENTITY_BASE;
+            let static_bytes = SPLIT_VA - static_base;
+            let dyn_base = SPLIT_VA;
+            let max_dyn = MAXWELL_BAR1_MAX_DYN_PDES as u64 * pde_span;
+            let avail_dyn = aperture.saturating_sub(SPLIT_VA);
+            let capped_dyn = if avail_dyn < max_dyn {
+                avail_dyn
+            } else {
+                max_dyn
+            };
+            let dyn_bytes = capped_dyn & !(pde_span - 1);
+            if dyn_bytes != 0 {
+                let num_static_pdes = SPLIT_VA.div_ceil(pde_span) as usize;
+                let num_dyn_pdes = (dyn_bytes / pde_span) as usize;
+                return (
+                    static_base,
+                    static_bytes,
+                    dyn_base,
+                    dyn_bytes,
+                    num_static_pdes,
+                    num_dyn_pdes,
+                );
+            }
+        }
+        let (id_base, id_bytes, num_pdes) =
+            maxwell_bar1_identity_layout(aperture, vram_floor, big_128k);
+        (id_base, id_bytes, 0, 0, num_pdes, 0)
+    }
+
     /// Base GPU virtual address for Maxwell internal-VA GR context buffers (960 GiB),
     /// inside the 40-bit 1 TiB VA space and disjoint from user VAs and `GOLDEN_*_VA`.
     pub const MAXWELL_GR_CTX_VA_BASE: u64 = 0xf0_0000_0000;
@@ -3720,6 +3774,25 @@ mod tests {
         assert_eq!(
             mmu_v1::maxwell_bar1_identity_layout(0x8000_0000, 0x1_0000_0000, true),
             (0x40_0000, 0x3fc0_0000, 8)
+        );
+
+        // Maxwell hybrid static+dynamic BAR1 layout (256 MiB BAR1 < 4 GiB VRAM).
+        assert_eq!(
+            mmu_v1::maxwell_bar1_hybrid_layout(0x1000_0000, 0xf800_0000, true),
+            (0x40_0000, 0x07c0_0000, 0x0800_0000, 0x0800_0000, 1, 1)
+        );
+        assert_eq!(
+            mmu_v1::maxwell_bar1_hybrid_layout(0x1000_0000, 0xf800_0000, false),
+            (0x40_0000, 0x07c0_0000, 0x0800_0000, 0x0800_0000, 2, 2)
+        );
+        // Pure static fallback when aperture covers usable VRAM or is < 256 MiB.
+        assert_eq!(
+            mmu_v1::maxwell_bar1_hybrid_layout(0x1000_0000, 0x0f00_0000, true),
+            (0x40_0000, 0x0f00_0000, 0, 0, 2, 0)
+        );
+        assert_eq!(
+            mmu_v1::maxwell_bar1_hybrid_layout(0x0800_0000, 0xf800_0000, true),
+            (0x40_0000, 0x07c0_0000, 0, 0, 1, 0)
         );
 
         // Maxwell internal-VA GR context slot layout.

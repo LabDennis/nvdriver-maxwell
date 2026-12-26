@@ -1390,12 +1390,24 @@ fn bar1_dynamic_active_in(engines: &LiveEnginePool, gpu_id: u32) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn bar1_allows_static_modeset_prefix(gpu_id: u32) -> bool {
-    !bar1_dynamic_active(gpu_id) || crate::ga10x::has_static_bar1_client_prefix(gpu_id)
+    !bar1_dynamic_active(gpu_id)
+        || bar1_static_prefix_end(gpu_id) != 0
+        || crate::ga10x::has_static_bar1_client_prefix(gpu_id)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_static_prefix_end(gpu_id: u32) -> u64 {
-    crate::ga10x::static_bar1_prefix_end(gpu_id)
+    let maxwell_end = unsafe {
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .filter(|e| e.arch_mode.is_maxwell() && e.has_dynamic_bar1())
+            .map_or(0, |e| e.bar1_identity_bytes)
+    };
+    if maxwell_end != 0 {
+        maxwell_end
+    } else {
+        crate::ga10x::static_bar1_prefix_end(gpu_id)
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1923,6 +1935,61 @@ pub(crate) unsafe fn lookup_direct_peer_bar1_bus(
     len: u64,
 ) -> Option<u64> {
     unsafe { (*ptr::addr_of!(LIVE_ENGINES)).direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) }
+}
+
+/// Returns `(bar0_a, bar1_a, bar0_b, bar1_b)` for `gpu_a` and `gpu_b` when direct BAR1 P2P is
+/// admitted between them (used by `LiveEnginePool` without aliasing `LIVE_ENGINES`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn direct_peer_bar_addrs(
+    gpu_a: u32,
+    gpu_b: u32,
+) -> Option<(u64, u64, u64, u64)> {
+    unsafe {
+        if !pcie_direct_bar1_allowed(gpu_a, gpu_b) {
+            return None;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let gpus = &(&*ptr).gpus;
+        Some((
+            gpus.bar0_phys(gpu_a)?,
+            gpus.bar1_phys(gpu_a)?,
+            gpus.bar0_phys(gpu_b)?,
+            gpus.bar1_phys(gpu_b)?,
+        ))
+    }
+}
+
+/// Ensures the direct-BAR1 (`dma_map_resource`) peer slot is retained between `local_gpu` and
+/// `owner_gpu` over the full peer window (static prefix + dynamic BAR1).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retain_direct_peer_bar1_slot(local_gpu: u32, owner_gpu: u32) -> bool {
+    unsafe {
+        let Some((bar0_a, bar1_a, bar0_b, bar1_b)) = direct_peer_bar_addrs(local_gpu, owner_gpu)
+        else {
+            return false;
+        };
+        (*ptr::addr_of_mut!(LIVE_ENGINES))
+            .setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, owner_gpu, bar0_b, bar1_b, true)
+            .is_some()
+    }
+}
+
+/// Resolves the peer DMA/bus address for a BAR1 VA on `owner_gpu` inside an active direct-BAR1
+/// peer slot (used for high-VRAM dynamic BAR1 peer mappings).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn direct_peer_bar1_dma_for_bar1_va(
+    local_gpu: u32,
+    owner_gpu: u32,
+    bar1_va: u64,
+    len: u64,
+) -> Option<u64> {
+    unsafe {
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .direct_peer_bar1_dma_for_bar1_va(local_gpu, owner_gpu, bar1_va, len)
+    }
 }
 
 /// Validates and retains one direct-BAR1 peer reference (creating the mapping or incrementing
@@ -8183,30 +8250,35 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .map_or((false, false), |f| (f.ecc_enabled, f.has_flash_page_list()));
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
-        let (has_pascal_userd_bar1, maxwell_bar1_bytes) = (&*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .map_or((false, 0), |engine| {
-                let id_bytes = if engine.arch_mode.is_maxwell() && engine.bar1_identity_base != 0 {
-                    engine.bar1_identity_bytes
-                } else {
-                    0
-                };
-                (engine.has_pascal_userd_bar1(), id_bytes)
-            });
+        let (has_pascal_userd_bar1, maxwell_bar1_bytes, maxwell_dyn_bar1) =
+            (&*ptr::addr_of!(LIVE_ENGINES))
+                .by_gpu(gpu_id)
+                .map_or((false, 0, false), |engine| {
+                    let is_mx = engine.arch_mode.is_maxwell() && engine.bar1_identity_base != 0;
+                    let id_bytes = if is_mx {
+                        engine.bar1_identity_bytes
+                    } else {
+                        0
+                    };
+                    (
+                        engine.has_pascal_userd_bar1(),
+                        id_bytes,
+                        is_mx && engine.has_dynamic_bar1(),
+                    )
+                });
         if retired_pages.is_ok() {
             if maxwell_bar1_bytes != 0 && maxwell_bar1_bytes <= legacy_video_last {
                 (&mut *node)
                     .classes
                     .memory
                     .set_bar1_mappable_end(gpu_id, maxwell_bar1_bytes);
+                let required = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
                 let peer_max = if (&*node).gpus.sli_over_pcie
-                    || ((&*node).gpus.force_p2p
-                        & nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT)
-                        != 0
+                    || ((&*node).gpus.force_p2p & required) == required
                 {
                     maxwell_bar1_bytes
                         .saturating_sub(nv_rs_core::rmapi::memory::BAR1_PEER_SMALL_RESERVE)
-                        .min(128 << 20)
+                        .min(64 << 20)
                 } else {
                     0
                 };
@@ -8303,7 +8375,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if maxwell_bar1_bytes != 0 {
-            mark_bar1_static_ready(gpu_id, maxwell_bar1_bytes);
+            if maxwell_dyn_bar1 {
+                mark_dyn_bar1_ready(gpu_id, maxwell_bar1_bytes);
+            } else {
+                mark_bar1_static_ready(gpu_id, maxwell_bar1_bytes);
+            }
         }
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
@@ -16670,14 +16746,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
 /// `force_p2p` or `sli_over_pcie` change so module-parameter ordering never affects placement.
 #[inline(never)]
 fn refresh_bar1_peer_windows(node: &mut Node) {
-    let enabled = node.gpus.sli_over_pcie
-        || (node.gpus.force_p2p & nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT) != 0;
+    let required = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
+    let enabled = node.gpus.sli_over_pcie || (node.gpus.force_p2p & required) == required;
     let count = node.classes.memory.bar1_mappable_entries().len();
     for i in 0..count {
         let (gpu_id, end, _) = node.classes.memory.bar1_mappable_entries()[i];
         let peer_max = if enabled && end != 0 {
             end.saturating_sub(nv_rs_core::rmapi::memory::BAR1_PEER_SMALL_RESERVE)
-                .min(128 << 20)
+                .min(64 << 20)
         } else {
             0
         };

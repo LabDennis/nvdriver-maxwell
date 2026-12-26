@@ -981,6 +981,370 @@ impl DynamicBar1Hw {
     }
 }
 
+/// Runtime hardware state for Maxwell MMU v1 dynamic BAR1 using pre-allocated small-PT-only
+/// PDE slots above the static 1:1 identity prefix.
+///
+/// Reuses [`DynamicBar1Allocator`] for refcounted VA management, rollback, and quarantine/retry,
+/// writing 4 KiB MMU v1 video PTEs directly into the pre-zeroed `dyn_small_pts` tables with zero
+/// runtime VRAM allocation and zero big/small PDE overlap hazards.
+pub(crate) struct MaxwellDynBar1Hw {
+    pub(crate) pdb_phys: u64,
+    pub(crate) big_128k: bool,
+    pub(crate) dyn_small_pts: [u64; 4],
+    pub(crate) num_dyn_pdes: u8,
+    pub(crate) alloc: DynamicBar1Allocator<crate::rmapi_node::kernel_alloc::KernelAlloc>,
+    scratch_chunks: DynVec<Bar1Chunk, crate::rmapi_node::kernel_alloc::KernelAlloc>,
+    scratch_ops: DynVec<Bar1PteOp, crate::rmapi_node::kernel_alloc::KernelAlloc>,
+    scratch_unmap: DynVec<Bar1PteOp, crate::rmapi_node::kernel_alloc::KernelAlloc>,
+    pub(crate) pending_unmap_ops: KernelVec<Bar1PteOp>,
+}
+
+impl MaxwellDynBar1Hw {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pdb_phys: 0,
+            big_128k: true,
+            dyn_small_pts: [0; 4],
+            num_dyn_pdes: 0,
+            alloc: DynamicBar1Allocator::new(),
+            scratch_chunks: DynVec::new(),
+            scratch_ops: DynVec::new(),
+            scratch_unmap: DynVec::new(),
+            pending_unmap_ops: KernelVec::new(),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn init_range(
+        &mut self,
+        pdb_phys: u64,
+        big_128k: bool,
+        dyn_va_start: u64,
+        dyn_va_end: u64,
+        small_pts: &[u64],
+    ) -> Result<(), NvStatus> {
+        self.clear_and_free();
+        if pdb_phys == 0 || small_pts.is_empty() || small_pts.len() > self.dyn_small_pts.len() {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let pde_span = self.pde_span_for(big_128k);
+        let expected_span = pde_span.saturating_mul(small_pts.len() as u64);
+        if dyn_va_end.saturating_sub(dyn_va_start) < expected_span {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        for &pt in small_pts {
+            if pt == 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+        }
+        self.alloc.init_range(dyn_va_start, dyn_va_end, false)?;
+        self.pdb_phys = pdb_phys;
+        self.big_128k = big_128k;
+        for (i, &pt) in small_pts.iter().enumerate() {
+            self.dyn_small_pts[i] = pt;
+        }
+        self.num_dyn_pdes = small_pts.len() as u8;
+        Ok(())
+    }
+
+    #[inline]
+    const fn pde_span_for(&self, big_128k: bool) -> u64 {
+        let big_shift: u32 = if big_128k { 17 } else { 16 };
+        (1u64 << big_shift) << 10
+    }
+
+    #[inline]
+    const fn pde_span(&self) -> u64 {
+        self.pde_span_for(self.big_128k)
+    }
+
+    #[inline(never)]
+    pub(crate) fn clear_and_free(&mut self) {
+        self.pdb_phys = 0;
+        self.big_128k = true;
+        self.dyn_small_pts = [0; 4];
+        self.num_dyn_pdes = 0;
+        self.alloc.clear_and_free();
+        self.scratch_chunks.clear_and_free();
+        self.scratch_ops.clear_and_free();
+        self.scratch_unmap.clear_and_free();
+        self.pending_unmap_ops.clear_and_free();
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.alloc.is_active() && self.pdb_phys != 0 && self.num_dyn_pdes != 0
+    }
+
+    #[inline]
+    pub(crate) fn va_start(&self) -> u64 {
+        self.alloc.va_start()
+    }
+
+    #[inline]
+    pub(crate) fn va_end(&self) -> u64 {
+        self.alloc.va_end()
+    }
+
+    /// Exclusive upper aperture boundary covered by this dynamic window (`dyn_base + dyn_bytes`).
+    #[inline]
+    pub(crate) fn aperture_end(&self) -> u64 {
+        self.alloc.aperture_bytes()
+    }
+
+    #[inline]
+    pub(crate) fn has_pinned_vram(&self) -> bool {
+        self.alloc.active_span_count() != 0 || !self.pending_unmap_ops.is_empty()
+    }
+
+    pub(crate) fn visit_pinned_vram(&self, mut visit: impl FnMut(u64, u64) -> bool) -> bool {
+        if !self.alloc.visit_active_vram_ranges(&mut visit) {
+            return false;
+        }
+        for op in self.pending_unmap_ops.as_slice() {
+            if op.mapped_bytes != 0 && !visit(op.vram_phys_aligned, op.mapped_bytes) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn stats(&self) -> Option<(u64, u64)> {
+        if !self.is_active() {
+            return None;
+        }
+        Some((
+            self.alloc.avail_bytes(),
+            self.alloc.max_contiguous_avail_bytes(),
+        ))
+    }
+
+    #[inline(never)]
+    fn write_op(&self, io: &impl DynBar1Io, op: Bar1PteOp, map: bool) -> Result<(), NvStatus> {
+        use nv_rs_core::uvm::mmu_v1 as uvm_mmu_v1;
+        use nv_rs_core::uvm::va_space::Protection;
+
+        let base = self.va_start();
+        let pde_span = self.pde_span();
+        let pde_count = usize::from(self.num_dyn_pdes);
+        let prot = if op.read_only {
+            Protection::ReadOnly
+        } else {
+            Protection::ReadWriteAtomic
+        };
+        let mut off = 0u64;
+        while off < op.mapped_bytes {
+            let va = op.bar1_va.checked_add(off).ok_or(status::INVALID_ADDRESS)?;
+            let rel = va.checked_sub(base).ok_or(status::INVALID_ADDRESS)?;
+            let pde_rel = (rel / pde_span) as usize;
+            if pde_rel >= pde_count {
+                return Err(status::INVALID_ADDRESS);
+            }
+            let slot = (rel % pde_span) >> 12;
+            let pte_addr = self.dyn_small_pts[pde_rel]
+                .checked_add(slot * 8)
+                .ok_or(status::INVALID_ADDRESS)?;
+            let pte = if map {
+                uvm_mmu_v1::make_pte(
+                    uvm_mmu_v1::Aperture::Video,
+                    op.vram_phys_aligned + off,
+                    prot,
+                    false,
+                )
+            } else {
+                0
+            };
+            io.write64_checked(pte_addr, pte).map_err(|(st, _)| st)?;
+            off += BAR1_PAGE_4K;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn drain_pending_unmaps_hw(&mut self, io: &impl DynBar1Io) {
+        if self.pending_unmap_ops.is_empty() {
+            return;
+        }
+        let mut all_ok = true;
+        for i in 0..self.pending_unmap_ops.len() {
+            let op = self.pending_unmap_ops.as_slice()[i];
+            if self.write_op(io, op, false).is_err() {
+                all_ok = false;
+            }
+        }
+        if all_ok && io.invalidate_bar1(self.pdb_phys).is_ok() {
+            self.alloc
+                .finish_unmap_va(self.pending_unmap_ops.as_slice());
+            self.pending_unmap_ops.clear();
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn retry_pending_unmaps(&mut self, io: &impl DynBar1Io) {
+        if !self.is_active() || !io.hw_live() {
+            return;
+        }
+        self.drain_pending_unmaps_hw(io);
+    }
+
+    #[inline(never)]
+    fn quarantine_scratch_unmap(&mut self) {
+        for &op in self.scratch_unmap.as_slice() {
+            let _ = self.pending_unmap_ops.push(op);
+        }
+    }
+
+    #[inline(never)]
+    fn rollback_va(&mut self, cookie: u64, out_extents: &mut KernelVec<Extent>) {
+        self.alloc.rollback_uninstalled(cookie);
+        out_extents.clear();
+    }
+
+    #[inline(never)]
+    fn rollback_hw(
+        &mut self,
+        io: &impl DynBar1Io,
+        cookie: u64,
+        undo_count: usize,
+        out_extents: &mut KernelVec<Extent>,
+    ) {
+        let mut all_ok = true;
+        for j in 0..undo_count {
+            let undo = self.scratch_ops.as_slice()[j];
+            if self.write_op(io, undo, false).is_err() {
+                all_ok = false;
+            }
+        }
+        let inv_ok = io.invalidate_bar1(self.pdb_phys).is_ok();
+        let _ = self.alloc.begin_unmap(cookie, &mut self.scratch_unmap);
+        if all_ok && inv_ok {
+            self.alloc.finish_unmap_va(self.scratch_unmap.as_slice());
+        } else {
+            self.quarantine_scratch_unmap();
+        }
+        out_extents.clear();
+    }
+
+    #[inline(never)]
+    pub(crate) fn map(
+        &mut self,
+        io: &impl DynBar1Io,
+        extents: &[(u64, u64)],
+        read_only: bool,
+        allow_discontig: bool,
+        out_extents: &mut KernelVec<Extent>,
+    ) -> Result<u64, NvStatus> {
+        out_extents.clear();
+        if !self.is_active() || !io.hw_live() {
+            return Err(status::NOT_SUPPORTED);
+        }
+        self.retry_pending_unmaps(io);
+        let cookie = self.alloc.reserve(
+            extents,
+            read_only,
+            allow_discontig,
+            &mut self.scratch_chunks,
+            &mut self.scratch_ops,
+        )?;
+        let chunk_count = self.scratch_chunks.len();
+        let quarantine_need = self
+            .pending_unmap_ops
+            .len()
+            .saturating_add(self.alloc.active_span_count());
+        if !self.scratch_unmap.reserve_total(chunk_count)
+            || !self.pending_unmap_ops.reserve_total(quarantine_need)
+        {
+            self.rollback_va(cookie, out_extents);
+            return Err(status::NO_MEMORY);
+        }
+        for i in 0..chunk_count {
+            let c = self.scratch_chunks.as_slice()[i];
+            let Some(last) = c.bar1_offset.checked_add(c.length.saturating_sub(1)) else {
+                self.rollback_va(cookie, out_extents);
+                return Err(status::INVALID_ADDRESS);
+            };
+            if out_extents
+                .push(Extent {
+                    base: c.bar1_offset,
+                    last,
+                })
+                .is_none()
+            {
+                self.rollback_va(cookie, out_extents);
+                return Err(status::NO_MEMORY);
+            }
+        }
+        let op_count = self.scratch_ops.len();
+        if op_count != 0 {
+            for i in 0..op_count {
+                let op = self.scratch_ops.as_slice()[i];
+                if let Err(err) = self.write_op(io, op, true) {
+                    self.rollback_hw(io, cookie, i + 1, out_extents);
+                    return Err(err);
+                }
+            }
+            if let Err(err) = io.invalidate_bar1(self.pdb_phys) {
+                self.rollback_hw(io, cookie, op_count, out_extents);
+                return Err(err);
+            }
+        }
+        Ok(cookie)
+    }
+
+    #[inline(never)]
+    pub(crate) fn unmap(&mut self, io: &impl DynBar1Io, cookie: u64) {
+        if !self.is_active() || cookie == 0 {
+            return;
+        }
+        let hw_live = io.hw_live();
+        if hw_live {
+            self.retry_pending_unmaps(io);
+        }
+        let found = matches!(
+            self.alloc.begin_unmap(cookie, &mut self.scratch_unmap),
+            Ok(true)
+        );
+        if !found {
+            return;
+        }
+        let unmap_count = self.scratch_unmap.len();
+        if unmap_count == 0 {
+            return;
+        }
+        if !hw_live {
+            self.quarantine_scratch_unmap();
+            return;
+        }
+        let mut all_ok = true;
+        for i in 0..unmap_count {
+            let op = self.scratch_unmap.as_slice()[i];
+            if self.write_op(io, op, false).is_err() {
+                all_ok = false;
+            }
+        }
+        if all_ok && io.invalidate_bar1(self.pdb_phys).is_ok() {
+            self.alloc.finish_unmap_va(self.scratch_unmap.as_slice());
+        } else {
+            self.quarantine_scratch_unmap();
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn restore(&mut self, io: &impl DynBar1Io) -> Result<(), NvStatus> {
+        if io.hw_live() && self.pdb_phys != 0 && !self.pending_unmap_ops.is_empty() {
+            self.drain_pending_unmaps_hw(io);
+        }
+        if self.alloc.active_span_count() != 0 {
+            return Err(status::IN_USE);
+        }
+        if !self.pending_unmap_ops.is_empty() {
+            return Err(status::INVALID_STATE);
+        }
+        self.clear_and_free();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,6 +1797,74 @@ mod tests {
         assert_eq!(*io.events.borrow(), ["inv_ok"]);
         hw.unmap(&io, cookie);
         hw.teardown_and_free(&mut io, true);
+        ext.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_dyn_bar1_map_unmap_quarantine_and_restore() {
+        use nv_rs_core::uvm::mmu_v1 as uvm_mmu_v1;
+
+        const PDB_PHYS: u64 = 0x0100_0000;
+        const SMALL_PT: u64 = 0x0200_0000;
+        const DYN_START: u64 = 0x0800_0000;
+        const DYN_END: u64 = 0x1000_0000;
+        const HIGH_VRAM: u64 = 0xc000_0000;
+        const MAP_LEN: u64 = 0x1_0000; // 64 KiB = 16 x 4 KiB PTEs
+
+        let mut io = CellMockBar1Io::new(0, 0, 0);
+        let mut hw = MaxwellDynBar1Hw::new();
+        hw.init_range(PDB_PHYS, true, DYN_START, DYN_END, &[SMALL_PT])
+            .expect("init_range");
+        assert!(hw.is_active());
+        assert!(!hw.has_pinned_vram());
+        assert_eq!(hw.aperture_end(), DYN_END);
+
+        let mut ext = KernelVec::new();
+        let c1 = hw
+            .map(&io, &[(HIGH_VRAM, MAP_LEN)], false, false, &mut ext)
+            .expect("map high VRAM");
+        assert_eq!(ext.len(), 1);
+        let mapped_va = ext.as_slice()[0].base;
+        assert!(mapped_va >= DYN_START && mapped_va + MAP_LEN <= DYN_END);
+        assert!(hw.has_pinned_vram());
+        assert_eq!(*io.invalidations.borrow(), [PDB_PHYS]);
+
+        // Verify all 16 4 KiB MMU v1 PTEs were written with PTE_VALID_TRUE.
+        let base_slot = (mapped_va - DYN_START) >> 12;
+        for i in 0..16u64 {
+            let pte = io.rd(SMALL_PT + (base_slot + i) * 8);
+            assert_ne!(pte & uvm_mmu_v1::PTE_VALID_TRUE, 0);
+            assert_eq!((pte >> 4) & 0x01ff_ffff, (HIGH_VRAM + i * 0x1000) >> 12);
+        }
+
+        // Unmap zeroes PTEs and releases pinned VRAM.
+        hw.unmap(&io, c1);
+        assert!(!hw.has_pinned_vram());
+        for i in 0..16u64 {
+            assert_eq!(io.rd(SMALL_PT + (base_slot + i) * 8), 0);
+        }
+        assert_eq!(io.invalidations.borrow().len(), 2);
+
+        // Unmap while offline quarantines in pending_unmap_ops until hardware returns.
+        let c2 = hw
+            .map(&io, &[(HIGH_VRAM + MAP_LEN, MAP_LEN)], false, false, &mut ext)
+            .expect("second map");
+        let va2 = ext.as_slice()[0].base;
+        let slot2 = (va2 - DYN_START) >> 12;
+        io.live = false;
+        hw.unmap(&io, c2);
+        assert!(hw.has_pinned_vram());
+        assert_eq!(hw.pending_unmap_ops.len(), 1);
+        assert_ne!(io.rd(SMALL_PT + slot2 * 8), 0);
+
+        io.live = true;
+        hw.retry_pending_unmaps(&io);
+        assert!(!hw.has_pinned_vram());
+        assert!(hw.pending_unmap_ops.is_empty());
+        assert_eq!(io.rd(SMALL_PT + slot2 * 8), 0);
+
+        hw.restore(&io).expect("restore");
+        assert!(!hw.is_active());
         ext.clear_and_free();
     }
 }

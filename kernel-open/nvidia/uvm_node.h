@@ -13,6 +13,7 @@ void nv_rs_uvm_vid_area_ending(unsigned int gpu_id);
 /* Whether a program has a GPU VA space on the GPU. */
 bool nv_rs_uvm_gpu_in_use(unsigned int gpu_id);
 void nv_rs_uvm_schedule_deferred_drain(void);
+bool nv_rs_uvm_drain_deferred_work(void);
 /* Whether a streaming DMA mapping of the page at `phys` reaches it without a swiotlb bounce buffer. */
 bool nv_rs_uvm_dma_maps_directly(struct device *dev, u64 phys);
 /* HMM H3a (uvm_node.c): the bound mm of a VA-space file for the pageable-fault service, and whether a VMA is one of

@@ -15174,6 +15174,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     }
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, false);
+    /* Drain deferred UVM page-tree frees/retirements before stopping the GPU engine so
+     * already-closed UVM trees release dynamic BAR1 cookies ahead of restore_dynamic_bar1(). */
+    (void)nv_rs_uvm_drain_deferred_work();
 #endif
     if (owner) {
         stop_err = nv_rs_gpu_owner_runtime_stop(owner);

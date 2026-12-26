@@ -6487,12 +6487,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(exp) = self.exports.slots[slot_idx].as_ref() else {
             return Err(status::INVALID_PARAMETER);
         };
-        // Reject cross-GPU memory imports so a client on GPU B can never import GPU A's
-        // VRAM offset into GPU B's device and scan out/map another GPU's memory.
+        // Reject cross-GPU memory imports unless this is a non-modeset caller importing
+        // Video backing between a P2P-admitted pair (so modeset scanout stays strictly
+        // isolated while Vulkan VK_KHR_external_memory_fd peer imports work).
         if let Some(mem) = exp.mem {
             if let Some(dst_dev) = self.classes.find(dst_client, dst_parent) {
                 if dst_dev.gpu_id != 0 && mem.gpu != 0 && dst_dev.gpu_id != mem.gpu {
-                    return Err(status::INVALID_PARAMETER);
+                    let allow_peer_vram = caller.owner != server::KERNEL_MODESET_OWNER
+                        && matches!(mem.backing, Backing::Video { .. })
+                        && (SystemView::has_reciprocal_nvlink(&self.gpus, dst_dev.gpu_id, mem.gpu)
+                            || self.gpus.pcie_p2p_allowed_pair(dst_dev.gpu_id, mem.gpu)
+                            || self
+                                .gpus
+                                .pcie_direct_bar1_allowed_pair(dst_dev.gpu_id, mem.gpu));
+                    if !allow_peer_vram {
+                        return Err(status::INVALID_PARAMETER);
+                    }
                 }
             }
         }
@@ -10379,5 +10389,195 @@ mod version_negotiation_tests {
         assert_eq!(node.classes.events.generation, gen_before_os_only + 1);
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
+    }
+
+    #[test]
+    fn cross_gpu_video_export_import_requires_p2p_and_rejects_modeset() {
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu_a = ga102_gpu();
+        gpu_a.card.gpu_id = 0x1700;
+        gpu_a.card.minor_number = 0;
+        let mut gpu_b = ga102_gpu();
+        gpu_b.card.gpu_id = 0x6500;
+        gpu_b.card.minor_number = 1;
+        node.gpus.add(gpu_a).unwrap();
+        node.gpus.add(gpu_b).unwrap();
+        node.gpu_open(0).unwrap();
+        node.gpu_open(1).unwrap();
+
+        let mut os = TrackOs {
+            export_fd: 55,
+            export_owner: 0xFD55,
+            ..Default::default()
+        };
+        let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+        let caller_for = |owner: u64| Caller {
+            owner,
+            pid: 1,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let owner_a = 0x5101;
+        let owner_b = 0x5102;
+        let client_a = 0xc1d0_5101u32;
+        let client_b = 0xc1d0_5102u32;
+        let client_kms = 0xc1d0_5103u32;
+        let dev_a = 0x0080_5101u32;
+        let dev_b = 0x0080_5102u32;
+        let dev_kms = 0x0080_5103u32;
+        let h_vid = 0x0040_5101u32;
+        alloc_root(&mut node, owner_a, client_a);
+        alloc_root(&mut node, owner_b, client_b);
+        alloc_root(&mut node, server::KERNEL_MODESET_OWNER, client_kms);
+
+        let alloc_dev = |node: &mut ControlNode<0, 0>, owner, client, dev, inst: u32| {
+            let mut os = NoOs;
+            let mut eng = NoEngine;
+            let mut writes = UserWrites::default();
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, client);
+            set_word(&mut top, 8, dev);
+            set_word(&mut top, 12, 0x0080);
+            set_quad(&mut top, 16, 0x2000);
+            set_word(&mut top, 24, 56);
+            let mut params = [0u8; 56];
+            set_word(&mut params, 0, inst);
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &call,
+                    &mut top,
+                    &mut params,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(word(&top, 40), status::OK.0);
+        };
+        alloc_dev(&mut node, owner_a, client_a, dev_a, 0);
+        alloc_dev(&mut node, owner_b, client_b, dev_b, 1);
+        alloc_dev(
+            &mut node,
+            server::KERNEL_MODESET_OWNER,
+            client_kms,
+            dev_kms,
+            1,
+        );
+
+        assert_eq!(
+            node.register_external_video_memory(
+                client_a, dev_a, h_vid, 0x1700, 0x100_0000, 0x10_0000, 0
+            ),
+            status::OK
+        );
+
+        let mut exp_top = [0u8; 32];
+        set_word(&mut exp_top, 0, client_a);
+        set_word(&mut exp_top, 4, client_a);
+        set_word(&mut exp_top, 8, CMD_OS_UNIX_EXPORT_OBJECT_TO_FD);
+        set_quad(&mut exp_top, 16, 0x1000);
+        set_word(&mut exp_top, 24, 24);
+        let mut exp_params = [0u8; 24];
+        set_word(&mut exp_params, 0, 1);
+        set_word(&mut exp_params, 4, dev_a);
+        set_word(&mut exp_params, 12, h_vid);
+        set_word(&mut exp_params, 16, 55);
+        let exp_call = Call {
+            caller: caller_for(owner_a),
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &exp_call,
+                &mut exp_top,
+                &mut exp_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&exp_top, 28), status::OK.0);
+
+        let import =
+            |node: &mut ControlNode<0, 0>, os: &mut TrackOs, owner, client, parent, handle| {
+                let mut eng = NoEngine;
+                let mut writes = UserWrites::default();
+                let mut top = [0u8; 32];
+                set_word(&mut top, 0, client);
+                set_word(&mut top, 4, client);
+                set_word(&mut top, 8, CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD);
+                set_quad(&mut top, 16, 0x1000);
+                set_word(&mut top, 24, 20);
+                let mut params = [0u8; 20];
+                set_word(&mut params, 0, 55);
+                set_word(&mut params, 4, 1);
+                set_word(&mut params, 12, parent);
+                set_word(&mut params, 16, handle);
+                let call = Call {
+                    caller: caller_for(owner),
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                };
+                assert_eq!(
+                    node.execute_full(
+                        os,
+                        &mut eng,
+                        &call,
+                        &mut top,
+                        &mut params,
+                        &mut [],
+                        &mut writes,
+                    ),
+                    0
+                );
+                word(&top, 28)
+            };
+
+        // Default force_p2p=0: cross-GPU import stays blocked.
+        node.gpus.force_p2p = 0;
+        assert_eq!(
+            import(&mut node, &mut os, owner_b, client_b, dev_b, 0x0040_5201),
+            status::INVALID_PARAMETER.0
+        );
+
+        // With force_p2p=0x411: userspace cross-GPU VRAM import succeeds and preserves owner GPU.
+        node.gpus.force_p2p = client::FORCE_P2P_BAR1_DIRECT_MASK;
+        assert_eq!(
+            import(&mut node, &mut os, owner_b, client_b, dev_b, 0x0040_5202),
+            status::OK.0
+        );
+        assert_eq!(
+            node.classes
+                .memory
+                .find(client_b, 0x0040_5202)
+                .map(|m| m.gpu),
+            Some(0x1700)
+        );
+
+        // Modeset caller stays strictly blocked even with force_p2p=0x411.
+        assert_eq!(
+            import(
+                &mut node,
+                &mut os,
+                server::KERNEL_MODESET_OWNER,
+                client_kms,
+                dev_kms,
+                0x0040_5203
+            ),
+            status::INVALID_PARAMETER.0
+        );
     }
 }

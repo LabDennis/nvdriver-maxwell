@@ -3852,3 +3852,13 @@ a new entry starts at SD-26.
 - **Suspect it when**: A GP100 query hits `0xc0e1010a` volatile counts with `ltc_ecc_enabled` or any ECC-enabled GPU with nonzero DRAM SBE/DBE counts queries `0xc0e10103`/`0xc0e10104`/`0xc0e10106` and receives `NV_ERR_NOT_SUPPORTED`. Or `nvidia-smi -q -d ECC` on a Tesla P100 shows `N/A` for the register file or L2, where stock shows a count.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ecc_enabled_mask`, `fb_c0e1_get_ltc_ecc_counts`, `ecc_aggregate_keep_dram_only`, comments `stock divergence SD-148`), `src/nvidia/src/rmapi/gpu.rs` (`counts_dram_ecc_only`).
 - **Status**: Open.
+
+### SD-269: Quadro K2200 (`GM107GL`) MCLK boost holds `DISP_FB_LOCK` without host/PMU `FB_PAUSE`
+
+- **Stock:** 580.178.04 pauses framebuffer clients from PMU Falcon microcode (clearing host pause bits `0x0000_1620` / `0x0000_26f0` and asserting `PMU_OUTPUT_SET` `0x0010_a7e0` bit 2 `FB_PAUSE`) around the GDDR5 self-refresh and MCLK PLL switch.
+- **nvdriver:** `gm107_mclk_boost::fb_block` does not clear `0x0000_1620` / `0x0000_26f0` or assert `PMU_OUTPUT_SET` bit 2 over PCIe from the host CPU. Instead it holds only the display ISO FB lock (`DISP_FB_LOCK`, `0x0062_c000 = 0x0f0f_0000`) when non-zero (and skips writing it on headless boots where `DISP_FB_LOCK == 0`).
+- **Why:** driving host/PMU `FB_PAUSE` from the host CPU outside PMU Falcon microcode pauses host BAR completions and stalls PCIe. `boost_gm107_k2200_mclk` and `restore_gm107_k2200_mclk` require exclusive register, clock, and memory-controller access (no active scanout or CUDA channels).
+- **Stock's likely reason:** stock executes the entire MCLK switch inside the PMU Falcon microcontroller rather than from host PCIe MMIO.
+- **Suspect it when:** a future caller attempts a live K2200 MCLK switch while display scanout or active GPU channels are issuing VRAM traffic.
+- **Code:** `src/nvidia/src/gpu/gm107_mclk_boost.rs` (`fb_block`, `fb_unblock`).
+- **Status:** open.

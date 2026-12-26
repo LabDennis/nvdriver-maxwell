@@ -7918,8 +7918,8 @@ fn gm107_k2200_restore_mclk_slot(
 ) {
     // SAFETY: Caller holds the owning `K2200MclkSlotGuard` for `slot_idx < 8`, guaranteeing exclusive access until drop.
     let saved_ref = unsafe {
-        let slots = &*K2200_MCLK_SLOTS.0.get();
-        &slots[slot_idx].saved
+        let slots = &mut *K2200_MCLK_SLOTS.0.get();
+        &mut slots[slot_idx].saved
     };
     let rc = nv_rs_core::gpu::gm107_mclk_boost::restore_gm107_k2200_mclk(
         &mut McRegisters(guard),

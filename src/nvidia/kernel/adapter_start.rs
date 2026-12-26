@@ -7895,11 +7895,8 @@ fn gm107_k2200_idle_pcie_downstep(
     guard: &mut LockedGpuRegisters,
     gov: &mut Gm107K2200Gov,
 ) {
-    // SAFETY: Queries module parameter and per-BDF override for this live PCI token.
-    if unsafe { !nv_rs_idle_pcie_gen() }
-        || gov.saved_idle_pcie_gen.is_some()
-        || effective_force_pcie_gen(pci) != 0
-    {
+    // SAFETY: Queries module parameter for this live PCI token.
+    if unsafe { !nv_rs_idle_pcie_gen() } || gov.saved_idle_pcie_gen.is_some() {
         return;
     }
     let res = nv_rs_core::gpu::pcie_bif::transition_legacy_xp_link_speed(

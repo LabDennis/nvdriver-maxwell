@@ -54,6 +54,23 @@ pub struct LinuxRegistry {
     reads: u64,
     device_context: Option<NonZeroU64>,
 }
+/// Builds a `CStr` up to and including the first NUL byte in `bytes` without
+/// pulling prebuilt `core::ffi::CStr::from_bytes_until_nul` from `libcore`,
+/// which is not compiled with `-Z function-return=thunk-extern` and can trigger
+/// `objtool` naked-return failures under `CONFIG_MITIGATION_RETHUNK`.
+pub(crate) fn cstr_from_bytes_until_nul(bytes: &[u8]) -> Option<&CStr> {
+    let mut nul = 0usize;
+    while nul < bytes.len() {
+        if bytes[nul] == 0 {
+            // SAFETY: `bytes[..=nul]` ends with `0` and contains no interior NUL
+            // bytes because the scan stops at the first `0`.
+            return Some(unsafe { CStr::from_bytes_with_nul_unchecked(&bytes[..=nul]) });
+        }
+        nul += 1;
+    }
+    None
+}
+
 impl LinuxRegistry {
     #[allow(clippy::result_large_err)] // retains the actual system-child reference
     pub fn open(parent: &PfSoftware, os: OsReference) -> Result<Self, Failure> {
@@ -136,7 +153,7 @@ impl LinuxRegistry {
             return Err(Error::Key);
         }
         nv_rs_core::le::idx::copy(&mut buffer[..name.len()], name);
-        let name = CStr::from_bytes_until_nul(&buffer).map_err(|_| Error::Key)?;
+        let name = cstr_from_bytes_until_nul(&buffer).ok_or(Error::Key)?;
         let result = self.read_dword_base(parent, name)?;
         self.last = Some((key, result.status));
         Ok(result)
@@ -403,5 +420,20 @@ impl<'a, 'p, 'n> CompleteDwordRegistry<'a, 'p, 'n> {
         } else {
             self.nbsi.read_dword_nbsi(self.parent, key)
         }
+    }
+}
+
+#[cfg(test)]
+mod cstr_tests {
+    use super::cstr_from_bytes_until_nul;
+
+    #[test]
+    fn handles_empty_missing_leading_interior_and_final_nul() {
+        assert_eq!(cstr_from_bytes_until_nul(b""), None);
+        assert_eq!(cstr_from_bytes_until_nul(b"abc"), None);
+        assert_eq!(cstr_from_bytes_until_nul(b"\0"), Some(c""));
+        assert_eq!(cstr_from_bytes_until_nul(b"\0tail"), Some(c""));
+        assert_eq!(cstr_from_bytes_until_nul(b"abc\0def\0"), Some(c"abc"));
+        assert_eq!(cstr_from_bytes_until_nul(b"xy\0"), Some(c"xy"));
     }
 }

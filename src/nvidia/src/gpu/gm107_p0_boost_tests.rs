@@ -34,6 +34,8 @@ const BASELINE: &[(u32, u32)] = &[
     (0x13715c, 0x81200202),
     (0x13717c, 0x20000003),
     (0x13726c, 0x81200202),
+    (0x137180, 3),
+    (0x137270, 0x81200303),
 ];
 
 // Stock 580.178.04 native-state Unicorn replay for PWM/GPC and stock
@@ -1451,7 +1453,7 @@ fn select_k2200_vf_curve_matches_all_four_dell_cards() {
         Gm107VfPoint {
             gpc_n: 53,
             gpc_sdm: 0,
-            pwm_duty: 0x60
+            pwm_duty: 0x5c
         }
     );
     assert_eq!(c65.dram_n2, 29);
@@ -1634,4 +1636,94 @@ fn slide_vf_point_slides_when_only_gpc_sdm_changes() {
     slide_gm107_k2200_vf_point(&mut io, target, |_| {}).unwrap();
     assert_eq!(io.regs[&GPC_SDM] & 0xffff, 0x0808);
     assert_eq!((io.regs[&GPC_COEFF] >> 8) & 0xff, 52);
+}
+
+#[test]
+fn k2200_hub2clk_boosts_and_restores_before_voltage_drop() {
+    let mut io = Io::default();
+    io.regs.insert(PWM_DUTY, 0x3a);
+    io.regs.insert(0x137044, 0x0001_2c13);
+    io.regs.insert(GPC_SDM, 0x0200_0000);
+    io.regs.insert(HUB2CLK_SOURCE, 3);
+    io.regs.insert(HUB2CLK_DIVIDER, HUB2CLK_P8_DIVIDER);
+
+    let saved = boost_gm107_k2200(
+        &mut io,
+        K2200_PCI_DEVICE,
+        K2200_SUBSYSTEM_ID,
+        Gm107BoardTarget::K2200_STOCK_P0,
+        |_| {},
+    )
+    .expect("boost with HUB2CLK");
+    assert_eq!(io.regs[&HUB2CLK_DIVIDER], HUB2CLK_P0_DIVIDER);
+
+    io.events.clear();
+    restore_gm107_k2200_p0(&mut io, saved, |_| {}).expect("restore with HUB2CLK");
+    assert_eq!(io.regs[&HUB2CLK_DIVIDER], HUB2CLK_P8_DIVIDER);
+    let ws = writes(&io);
+    let hub2_pos = ws
+        .iter()
+        .position(|&(r, v)| r == HUB2CLK_DIVIDER && v == HUB2CLK_P8_DIVIDER)
+        .expect("HUB2CLK restore write");
+    let volt_pos = ws
+        .iter()
+        .position(|&(r, v)| r == PWM_DUTY && (v & !PWM_PENDING) == 0x3a)
+        .expect("PWM_DUTY restore write");
+    assert!(
+        hub2_pos < volt_pos,
+        "HUB2CLK must restore before lowering voltage"
+    );
+}
+
+#[test]
+fn k2200_hub2clk_readback_failure_rolls_back_divider() {
+    let mut io = Io::default();
+    io.regs.insert(PWM_DUTY, 0x3a);
+    io.regs.insert(0x137044, 0x0001_2c13);
+    io.regs.insert(GPC_SDM, 0x0200_0000);
+    io.regs.insert(HUB2CLK_SOURCE, 3);
+    io.regs.insert(HUB2CLK_DIVIDER, HUB2CLK_P8_DIVIDER);
+    io.drop_write = Some((HUB2CLK_DIVIDER, HUB2CLK_P0_DIVIDER));
+
+    let err = boost_gm107_k2200(
+        &mut io,
+        K2200_PCI_DEVICE,
+        K2200_SUBSYSTEM_ID,
+        Gm107BoardTarget::K2200_STOCK_P0,
+        |_| {},
+    )
+    .expect_err("must roll back on HUB2CLK readback error");
+    assert!(matches!(
+        err,
+        K2200BoostError::Transition {
+            cause: ClockError::Readback {
+                offset: HUB2CLK_DIVIDER,
+                ..
+            },
+            recovery: Ok(()),
+        }
+    ));
+    assert_eq!(io.regs[&HUB2CLK_DIVIDER], HUB2CLK_P8_DIVIDER);
+}
+
+#[test]
+fn k2200_hub2clk_untouched_when_source_differs() {
+    let mut io = Io::default();
+    io.regs.insert(PWM_DUTY, 0x3a);
+    io.regs.insert(0x137044, 0x0001_2c13);
+    io.regs.insert(GPC_SDM, 0x0200_0000);
+    io.regs.insert(HUB2CLK_SOURCE, 0);
+    io.regs.insert(HUB2CLK_DIVIDER, HUB2CLK_P8_DIVIDER);
+
+    let saved = boost_gm107_k2200(
+        &mut io,
+        K2200_PCI_DEVICE,
+        K2200_SUBSYSTEM_ID,
+        Gm107BoardTarget::K2200_STOCK_P0,
+        |_| {},
+    )
+    .expect("boost with non-matching HUB2CLK source");
+    assert_eq!(io.regs[&HUB2CLK_DIVIDER], HUB2CLK_P8_DIVIDER);
+    restore_gm107_k2200_p0(&mut io, saved, |_| {}).unwrap();
+    assert_eq!(io.regs[&HUB2CLK_DIVIDER], HUB2CLK_P8_DIVIDER);
 }

@@ -70,6 +70,17 @@ pub const CLASS_NVENC_GP100: u32 = 0xc1b7;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
+/// Outcome of hardware or direct-BAR1 P2P setup for an `NV50_P2P` (`0x503b`) object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum P2pSetupOutcome {
+    /// No live engine pair present (offline/mock caller).
+    Offline,
+    /// Hardware NVLink or PCIe P2P Mailbox programmed with local/remote peer IDs.
+    Hardware(u8, u8),
+    /// Direct `dma_map_resource` BAR1 bookkeeping slot armed (no hardware peer ID).
+    DirectBar1,
+}
+
 #[inline]
 pub const fn is_compute_class(class: u32) -> bool {
     matches!(
@@ -954,10 +965,8 @@ pub trait Engine {
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
-    /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
-    /// Returns `Ok(Some((peer_id_a, peer_id_b)))` when hardware setup succeeded, `Ok(None)` when
-    /// no live engine pair is present for offline/mock callers, or `Err(status)` when a live
-    /// transport setup failed.
+    /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`,
+    /// or arms a direct `dma_map_resource` BAR1 bookkeeping slot.
     fn p2p_mailbox_setup(
         &mut self,
         _gpu_a: u32,
@@ -966,8 +975,8 @@ pub trait Engine {
         _gpu_b: u32,
         _bar0_b: u64,
         _bar1_b: u64,
-    ) -> Result<Option<(u8, u8)>, NvStatus> {
-        Ok(None)
+    ) -> Result<P2pSetupOutcome, NvStatus> {
+        Ok(P2pSetupOutcome::Offline)
     }
 
     /// Releases one reference on the GV100 hardware PCIe P2P Mailbox between `gpu_a`

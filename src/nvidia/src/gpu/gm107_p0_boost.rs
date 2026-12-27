@@ -58,6 +58,10 @@ const HUBK06_SOURCE: u32 = 0x13717c;
 const HUBK06_DIVIDER: u32 = 0x13726c;
 const HUBK06_SOURCE_PLL: u32 = 1 << 8;
 const HUBK06_SOURCE_DIVIDER: u32 = 1 << 30;
+const HUB2CLK_SOURCE: u32 = 0x13_7180;
+const HUB2CLK_DIVIDER: u32 = 0x13_7270;
+const HUB2CLK_P8_DIVIDER: u32 = 0x8120_0303; // 648 MHz (SPPLL0 1620 MHz / 2.5)
+const HUB2CLK_P0_DIVIDER: u32 = 0x8120_0301; // 1080 MHz (SPPLL0 1620 MHz / 1.5, Stock 580.178.04 P0 parity)
 const SOURCE_PLL: u32 = 1 << 28;
 
 const PLL_ENABLE: u32 = 1;
@@ -674,6 +678,8 @@ impl K2200ClockPoint {
 pub struct SavedK2200Clock {
     inner: SavedGraphicsClock,
     entry_duty: u32,
+    hub2clk_entry_divider: Option<u32>,
+    hub2clk_boosted: bool,
 }
 
 impl SavedK2200Clock {
@@ -838,6 +844,10 @@ pub fn boost_gm107_k2200_p0(
         };
         check(io, HUBK06_DIVIDER, u32::MAX, hubk06_divider)?;
         let entry_scale = read(io, GPC_DETECTOR_SCALE)?;
+        let hub2clk_entry_divider = match (io.read32(HUB2CLK_SOURCE), io.read32(HUB2CLK_DIVIDER)) {
+            (Ok(3), Ok(HUB2CLK_P8_DIVIDER)) => Some(HUB2CLK_P8_DIVIDER),
+            _ => None,
+        };
         Ok(SavedK2200Clock {
             inner: SavedGraphicsClock {
                 hubk06_source,
@@ -848,6 +858,8 @@ pub fn boost_gm107_k2200_p0(
                 stage: Stage::Voltage,
             },
             entry_duty,
+            hub2clk_entry_divider,
+            hub2clk_boosted: false,
         })
     })();
     let mut saved = preflight.map_err(K2200BoostError::Preflight)?;
@@ -884,6 +896,11 @@ pub fn boost_gm107_k2200_p0(
             HUBK06_SOURCE_DIVIDER,
         )?;
         change(io, HUBK06_SOURCE, HUBK06_SOURCE_PLL, HUBK06_SOURCE_PLL)?;
+        if saved.hub2clk_entry_divider.is_some() {
+            write(io, HUB2CLK_DIVIDER, HUB2CLK_P0_DIVIDER)?;
+            saved.hub2clk_boosted = true;
+            check(io, HUB2CLK_DIVIDER, u32::MAX, HUB2CLK_P0_DIVIDER)?;
+        }
         verify_k2200_post_boost(
             io,
             saved.inner.entry_coeff,
@@ -948,6 +965,13 @@ pub fn restore_gm107_k2200_p0(
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), K2200RestoreError> {
     let inner_res = (|| -> Result<(), ClockError> {
+        if saved.hub2clk_boosted {
+            if let Some(entry_div) = saved.hub2clk_entry_divider {
+                write(io, HUB2CLK_DIVIDER, entry_div)?;
+                check(io, HUB2CLK_DIVIDER, u32::MAX, entry_div)?;
+            }
+            saved.hub2clk_boosted = false;
+        }
         if saved.inner.stage >= Stage::HubK06 {
             change(io, HUBK06_SOURCE, HUBK06_SOURCE_PLL, 0)?;
             change(
@@ -1255,12 +1279,13 @@ pub const fn select_k2200_vf_curve(
     } else if entry_duty <= 0x36 {
         // Golden-sample high-ASIC full slot (e.g. 65:00.0 entry_duty=0x36, SLOT2 75 W).
         // Threshold <= 0x36 avoids promoting warm-booted standard cards (e.g. 17:00.0 at 42C).
-        // Soak-verified mm=0 @ 52C with prof=3 & hard-cap dram_n2=29 (n=54 flipped @ 55C).
+        // Wave 3 soak-verified mm=0 at 0x58 (1150 mV); locked at 0x5c (1175 mV, -25 mV undervolt
+        // with +25 mV margin), prof=3 & hard-cap dram_n2=29 (n=54 flipped @ 55C).
         Gm107VfCurve {
             full: Gm107VfPoint {
                 gpc_n: 53,
                 gpc_sdm: 0,
-                pwm_duty: 0x60,
+                pwm_duty: 0x5c,
             },
             warm: Gm107VfPoint {
                 gpc_n: 52,
@@ -1410,6 +1435,10 @@ pub fn boost_gm107_k2200(
         };
         check(io, HUBK06_DIVIDER, u32::MAX, hubk06_divider)?;
         let entry_scale = read(io, GPC_DETECTOR_SCALE)?;
+        let hub2clk_entry_divider = match (io.read32(HUB2CLK_SOURCE), io.read32(HUB2CLK_DIVIDER)) {
+            (Ok(3), Ok(HUB2CLK_P8_DIVIDER)) => Some(HUB2CLK_P8_DIVIDER),
+            _ => None,
+        };
         Ok(SavedK2200Clock {
             inner: SavedGraphicsClock {
                 hubk06_source,
@@ -1420,6 +1449,8 @@ pub fn boost_gm107_k2200(
                 stage: Stage::Voltage,
             },
             entry_duty,
+            hub2clk_entry_divider,
+            hub2clk_boosted: false,
         })
     })();
     let mut saved = preflight.map_err(K2200BoostError::Preflight)?;
@@ -1456,6 +1487,11 @@ pub fn boost_gm107_k2200(
             HUBK06_SOURCE_DIVIDER,
         )?;
         change(io, HUBK06_SOURCE, HUBK06_SOURCE_PLL, HUBK06_SOURCE_PLL)?;
+        if saved.hub2clk_entry_divider.is_some() {
+            write(io, HUB2CLK_DIVIDER, HUB2CLK_P0_DIVIDER)?;
+            saved.hub2clk_boosted = true;
+            check(io, HUB2CLK_DIVIDER, u32::MAX, HUB2CLK_P0_DIVIDER)?;
+        }
         verify_k2200_post_boost(
             io,
             saved.inner.entry_coeff,

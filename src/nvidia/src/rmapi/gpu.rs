@@ -12368,7 +12368,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     .engine
                     .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
                 {
-                    Ok(Some((peer_a, peer_b))) => {
+                    Ok(super::channel::P2pSetupOutcome::Hardware(peer_a, peer_b)) => {
                         if let Some(entry) = self
                             .classes
                             .p2p_links
@@ -12381,7 +12381,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         put(params, 8, 1u32 << peer_a);
                         put(params, 12, 1u32 << peer_b);
                     }
-                    Ok(None) => {}
+                    Ok(super::channel::P2pSetupOutcome::DirectBar1) => {
+                        if let Some(entry) = self
+                            .classes
+                            .p2p_links
+                            .iter_mut()
+                            .flatten()
+                            .find(|l| l.client == object.client && l.handle == object.handle)
+                        {
+                            entry.hw_armed = true;
+                        }
+                        put(params, 8, 0);
+                        put(params, 12, 0);
+                    }
+                    Ok(super::channel::P2pSetupOutcome::Offline) => {}
                     Err(st) => {
                         self.classes.remove(object.client, object.handle);
                         return st;

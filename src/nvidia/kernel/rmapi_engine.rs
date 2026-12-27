@@ -17072,14 +17072,14 @@ impl Engine for LiveEnginePool {
         gpu_b: u32,
         bar0_b: u64,
         bar1_b: u64,
-    ) -> Result<Option<(u8, u8)>, NvStatus> {
+    ) -> Result<nv_rs_core::rmapi::channel::P2pSetupOutcome, NvStatus> {
         if !unsafe { crate::rmapi_node::p2p_transport_allowed(gpu_a, gpu_b) } {
             return Err(status::NOT_SUPPORTED);
         }
         let both_active = self.engines.iter().any(|e| e.active && e.gpu_id == gpu_a)
             && self.engines.iter().any(|e| e.active && e.gpu_id == gpu_b);
         if !both_active {
-            return Ok(None);
+            return Ok(nv_rs_core::rmapi::channel::P2pSetupOutcome::Offline);
         }
         let has_nvlink = self.nvlink_mask_between(gpu_a, gpu_b) != 0
             && self.nvlink_mask_between(gpu_b, gpu_a) != 0;
@@ -17096,7 +17096,15 @@ impl Engine for LiveEnginePool {
             force_direct,
             allow_mailbox_fallback,
         ) {
-            Some(pair) => Ok(Some(pair)),
+            Some((peer_a, peer_b)) => {
+                if self.has_direct_bar1_slot(gpu_a, gpu_b) {
+                    Ok(nv_rs_core::rmapi::channel::P2pSetupOutcome::DirectBar1)
+                } else {
+                    Ok(nv_rs_core::rmapi::channel::P2pSetupOutcome::Hardware(
+                        peer_a, peer_b,
+                    ))
+                }
+            }
             None => Err(status::NOT_SUPPORTED),
         }
     }

@@ -220,15 +220,15 @@ impl Engine for RecordingEngine {
         gpu_b: u32,
         _: u64,
         _: u64,
-    ) -> Result<Option<(u8, u8)>, NvStatus> {
+    ) -> Result<super::channel::P2pSetupOutcome, NvStatus> {
         if let Some(st) = self.p2p_setup_error {
             return Err(st);
         }
         let Some((a, b)) = self.peer_ids else {
-            return Ok(None);
+            return Ok(super::channel::P2pSetupOutcome::Offline);
         };
         self.p2p_link = Some([(gpu_a, gpu_b, a), (gpu_b, gpu_a, b)]);
-        Ok(Some((a, b)))
+        Ok(super::channel::P2pSetupOutcome::Hardware(a, b))
     }
     fn p2p_mailbox_teardown(&mut self, _: u32, _: u32) {
         self.p2p_link = None;

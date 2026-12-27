@@ -1211,13 +1211,13 @@ pub const fn select_k2200_vf_curve(
     pcie_link_width: u8,
     pcie_link_gen: u8,
 ) -> Gm107VfCurve {
-    // Hardware-verified per-ramcfg GDDR5 timing profile (4x K2200 live sweep):
+    // Hardware-verified per-ramcfg GDDR5 timing profile (4x K2200 Wave 2 sweep):
     // - ramcfg=4: Mild (1) clean; Tight (2) / Aggressive (3) produce bit flips.
     // - ramcfg=6 (Samsung): Stock (0) optimal (Tight/Aggr add zero D2D gain).
-    // - ramcfg=7: Tight (2) verified mm=0 with +1.1% VRAM D2D uplift (Aggr 3 also mm=0).
+    // - ramcfg=7: Aggressive (3) verified mm=0 at 54.0, 54.5 (1154.20 GFLOPS), and 55.0.
     let gddr5_profile = match ramcfg {
         4 => 1,
-        7 => 2,
+        7 => 3,
         _ => 0,
     };
     let dram_n2 = match ramcfg {
@@ -1227,11 +1227,11 @@ pub const fn select_k2200_vf_curve(
     };
     if pcie_link_width <= 4 || pcie_link_gen <= 2 {
         // Low-power / narrow PCH slot (e.g. 04:00.0 SLOT5 Gen2x4, 25 W spec).
-        // Live-verified peak: n=52 @ 0x50 (1100 mV, 1200+ GFLOPS concurrent, 30C) with
-        // stock XBAR/SYS fabric (80/80) — higher XBAR/SYS (92/88) flips single bits at 1100 mV.
+        // 4-GPU thermal soak-verified (0 mismatches across 159 hot cycles @ 40C):
+        // n=50 @ 0x50 (1100 mV) with stock XBAR/SYS fabric (80/80); n=52 flipped bits at 33-42C.
         Gm107VfCurve {
             full: Gm107VfPoint {
-                gpc_n: 52,
+                gpc_n: 50,
                 gpc_sdm: 0,
                 pwm_duty: 0x50,
             },
@@ -1255,9 +1255,10 @@ pub const fn select_k2200_vf_curve(
     } else if entry_duty <= 0x36 {
         // Golden-sample high-ASIC full slot (e.g. 65:00.0 entry_duty=0x36, SLOT2 75 W).
         // Threshold <= 0x36 avoids promoting warm-booted standard cards (e.g. 17:00.0 at 42C).
+        // Soak-verified mm=0 @ 52C with prof=3 & hard-cap dram_n2=29 (n=54 flipped @ 55C).
         Gm107VfCurve {
             full: Gm107VfPoint {
-                gpc_n: 54,
+                gpc_n: 53,
                 gpc_sdm: 0,
                 pwm_duty: 0x60,
             },
@@ -1280,9 +1281,10 @@ pub const fn select_k2200_vf_curve(
         }
     } else {
         // Standard-ASIC full slot (e.g. 17:00.0 SLOT4 & b3:00.0 SLOT1).
+        // Soak-verified mm=0 @ 48-50C with XBAR=96/SYS=92, dram_n2=32, prof=1 (n=52 flipped @ 47-52C).
         Gm107VfCurve {
             full: Gm107VfPoint {
-                gpc_n: 52,
+                gpc_n: 50,
                 gpc_sdm: 0,
                 pwm_duty: 0x60,
             },
@@ -1321,17 +1323,19 @@ pub fn slide_gm107_k2200_vf_point(
     }
     let cur_duty = read(io, PWM_DUTY)?;
     let cur_n = (read(io, GPC_COEFF)? >> 8) & 0xff;
+    let cur_sdm = (read(io, GPC_SDM)? & 0xff) as u8;
+    let pll_changed = cur_n != point.gpc_n || cur_sdm != point.gpc_sdm;
     if point.pwm_duty > cur_duty {
         set_voltage(io, point.pwm_duty, &mut delay_us)?;
-        if cur_n != point.gpc_n {
+        if pll_changed {
             slide_gm107_k2200_gpc(io, point.gpc_n, point.gpc_sdm, &mut delay_us)?;
         }
     } else if point.pwm_duty < cur_duty {
-        if cur_n != point.gpc_n {
+        if pll_changed {
             slide_gm107_k2200_gpc(io, point.gpc_n, point.gpc_sdm, &mut delay_us)?;
         }
         set_voltage(io, point.pwm_duty, &mut delay_us)?;
-    } else if cur_n != point.gpc_n {
+    } else if pll_changed {
         slide_gm107_k2200_gpc(io, point.gpc_n, point.gpc_sdm, &mut delay_us)?;
     }
     Ok(())

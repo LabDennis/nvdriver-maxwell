@@ -1418,7 +1418,7 @@ fn select_k2200_vf_curve_matches_all_four_dell_cards() {
     assert_eq!(
         c04.full,
         Gm107VfPoint {
-            gpc_n: 52,
+            gpc_n: 50,
             gpc_sdm: 0,
             pwm_duty: 0x50
         }
@@ -1435,34 +1435,34 @@ fn select_k2200_vf_curve_matches_all_four_dell_cards() {
     assert_eq!(
         c17.full,
         Gm107VfPoint {
-            gpc_n: 52,
+            gpc_n: 50,
             gpc_sdm: 0,
             pwm_duty: 0x60
         }
     );
     assert_eq!(c17.dram_n2, 32);
     assert_eq!(c17.gddr5_profile, 1);
-    assert_eq!(select_k2200_vf_curve(0x37, 4, 16, 3).full.gpc_n, 52);
+    assert_eq!(select_k2200_vf_curve(0x37, 4, 16, 3).full.gpc_n, 50);
 
     // 65:00.0: CPU Gen3x16, strap=7, entry_duty=0x36 (Golden Sample)
     let c65 = select_k2200_vf_curve(0x36, 7, 16, 3);
     assert_eq!(
         c65.full,
         Gm107VfPoint {
-            gpc_n: 54,
+            gpc_n: 53,
             gpc_sdm: 0,
             pwm_duty: 0x60
         }
     );
     assert_eq!(c65.dram_n2, 29);
-    assert_eq!(c65.gddr5_profile, 2);
+    assert_eq!(c65.gddr5_profile, 3);
 
     // b3:00.0: CPU Gen3x8, strap=4, entry_duty=0x39
     let cb3 = select_k2200_vf_curve(0x39, 4, 8, 3);
     assert_eq!(
         cb3.full,
         Gm107VfPoint {
-            gpc_n: 52,
+            gpc_n: 50,
             gpc_sdm: 0,
             pwm_duty: 0x60
         }
@@ -1614,4 +1614,24 @@ fn k2200_vf_curve_sets_xbar_sys_and_power_guard_steps_safely() {
         |_| {}
     )
     .is_ok());
+}
+
+#[test]
+fn slide_vf_point_slides_when_only_gpc_sdm_changes() {
+    let mut io = Io::default();
+    io.regs.insert(PWM_DUTY, 0x60);
+    io.regs.insert(MUX, GPC_MUX_BIT);
+    io.regs.insert(GPC_PLL, PLL_ACTIVE);
+    io.regs.insert(GPC_UPDATE, 0);
+    io.regs.insert(GPC_COEFF, 0x0001_3408);
+    io.regs.insert(GPC_SDM, 0x0200_0000);
+
+    let target = Gm107VfPoint {
+        gpc_n: 52,
+        gpc_sdm: 0x08,
+        pwm_duty: 0x60,
+    };
+    slide_gm107_k2200_vf_point(&mut io, target, |_| {}).unwrap();
+    assert_eq!(io.regs[&GPC_SDM] & 0xffff, 0x0808);
+    assert_eq!((io.regs[&GPC_COEFF] >> 8) & 0xff, 52);
 }

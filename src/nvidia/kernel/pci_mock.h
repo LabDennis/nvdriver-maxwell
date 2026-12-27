@@ -420,11 +420,15 @@ static int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
     p->device_control &= (u16)~clear;
     return 0;
 }
+static inline int pcie_capability_clear_and_set_word(struct pci_dev *p, int where, u16 clear, u16 set)
+{ (void)p; (void)where; (void)clear; (void)set; return 0; }
 #else
-static int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
+static inline int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
 { (void)p; (void)where; (void)set; return 0; }
-static int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
+static inline int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
 { (void)p; (void)where; (void)clear; return 0; }
+static inline int pcie_capability_clear_and_set_word(struct pci_dev *p, int where, u16 clear, u16 set)
+{ (void)p; (void)where; (void)clear; (void)set; return 0; }
 #endif
 #ifdef NV_RS_PCI_MOCK_FALCON
 static u32 nv_rs_fixture_mmio_read(const u32 *address);

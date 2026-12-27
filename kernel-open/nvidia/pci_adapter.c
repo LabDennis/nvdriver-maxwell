@@ -687,7 +687,9 @@ void nv_rs_pci_aspm_set_active(struct nv_rs_pci *p, bool active)
         if (!p->aspm_suppressed)
             return;
         if (p->saved_aspm_bits != 0)
-            (void)pcie_capability_set_word(pdev, PCI_EXP_LNKCTL, p->saved_aspm_bits);
+            (void)pcie_capability_clear_and_set_word(pdev, PCI_EXP_LNKCTL,
+                                                     PCI_EXP_LNKCTL_ASPMC,
+                                                     p->saved_aspm_bits);
         p->saved_aspm_bits = 0;
         p->aspm_suppressed = false;
     }

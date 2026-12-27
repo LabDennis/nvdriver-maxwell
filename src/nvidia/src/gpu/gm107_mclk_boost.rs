@@ -98,6 +98,8 @@ const FBIO_DELAY_6B8: u32 = 0x10_f6b8;
 const FBIO_DELAY_6BC: u32 = 0x10_f6bc;
 
 const FBIO_SPARE_800: u32 = 0x10_f800;
+const FBPA_FBIO_HIGH_SPEED: u32 = 0x10_fd40;
+const FBPA_FBIO_HIGH_SPEED_EN: u32 = 0x20;
 const FBIO_CFG1: u32 = 0x10_f808;
 const FBIO_CFG2: u32 = 0x10_f824;
 const FBIO_CFG3: u32 = 0x10_f82c;
@@ -434,6 +436,7 @@ pub struct SavedK2200Mclk {
     r10f6b8: u32,
     r10f6bc: u32,
     r10f800: u32,
+    r10fd40: u32,
     r10f808: u32,
     r10f824: u32,
     r10f82c: u32,
@@ -496,6 +499,7 @@ impl SavedK2200Mclk {
         r10f6b8: 0,
         r10f6bc: 0,
         r10f800: 0,
+        r10fd40: 0,
         r10f808: 0,
         r10f824: 0,
         r10f82c: 0,
@@ -562,6 +566,7 @@ impl SavedK2200Mclk {
             r10f6b8: z,
             r10f6bc: z,
             r10f800: z,
+            r10fd40: z,
             r10f808: z,
             r10f824: z,
             r10f82c: z,
@@ -1099,6 +1104,7 @@ fn capture_state_into(
     out.r10f6b8 = rd(io, FBIO_DELAY_6B8)?;
     out.r10f6bc = rd(io, FBIO_DELAY_6BC)?;
     out.r10f800 = rd(io, FBIO_SPARE_800)?;
+    out.r10fd40 = rd(io, FBPA_FBIO_HIGH_SPEED)?;
     out.r10f808 = rd(io, FBIO_CFG1)?;
     out.r10f824 = rd(io, FBIO_CFG2)?;
     out.r10f82c = rd(io, FBIO_CFG3)?;
@@ -1974,6 +1980,14 @@ pub fn boost_gm107_k2200_mclk(
 
     let post_res = (|| -> Result<(), MclkError> {
         mask_wr(io, FBPA_CFG0, 0x800, 0x800)?;
+        if (saved.r10fd40 & FBPA_FBIO_HIGH_SPEED_EN) == 0 {
+            mask_wr(
+                io,
+                FBPA_FBIO_HIGH_SPEED,
+                FBPA_FBIO_HIGH_SPEED_EN,
+                FBPA_FBIO_HIGH_SPEED_EN,
+            )?;
+        }
         for &(reg, val) in &P0_ARBITER {
             wr(io, reg, val)?;
         }
@@ -2133,6 +2147,9 @@ pub fn restore_gm107_k2200_mclk(
 
     let mut tables_touched = false;
     let finalize = (|| -> Result<(), MclkError> {
+        if (saved.r10fd40 & FBPA_FBIO_HIGH_SPEED_EN) == 0 {
+            mask_wr(io, FBPA_FBIO_HIGH_SPEED, FBPA_FBIO_HIGH_SPEED_EN, 0)?;
+        }
         wr(io, FBPA_CFG0, saved.fbpa_cfg0)?;
         tables_touched = true;
         restore_k2200_fbpa_tables(io, saved)?;
@@ -2145,6 +2162,14 @@ pub fn restore_gm107_k2200_mclk(
                 reapply_k2200_p0_fbpa_tables(io, p0.r10f65c & 0xf0)?;
             }
             recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)?;
+            if (p0.r10fd40 & FBPA_FBIO_HIGH_SPEED_EN) != 0 {
+                mask_wr(
+                    io,
+                    FBPA_FBIO_HIGH_SPEED,
+                    FBPA_FBIO_HIGH_SPEED_EN,
+                    FBPA_FBIO_HIGH_SPEED_EN,
+                )?;
+            }
             wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
             restore_arb_regs(io, &p0, progress.arbiter_written)?;
             fb_unblock(io, blk, &mut delay_us)?;

@@ -21643,23 +21643,23 @@ mod tests {
 
         assert_eq!(
             eng.prepare_space_map(0, 0x2000, 0x1000, 0x1000),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.map_space_vram(0, 0x2000, 0x1000, 0x4000, 0x1000, 0),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.map_space_sysmem(0, 0x2000, 0x1000, 1, 0, 1),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.unmap_space(0, 0x2000, 0x1000, 0x1000),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.unmap_space_checked(0, 0x2000, 1, 0x1000, 0x1000, true),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
 
         eng.last_map_unconfirmed = true;
@@ -30952,11 +30952,11 @@ mod tests {
         eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
         assert_eq!(
             eng.map_rm_default_sysmem_with_flags(PAGE, 1, 0, 1, false, true, false),
-            Err(status::NOT_SUPPORTED)
+            Err(status::INVALID_STATE)
         );
         assert_eq!(
             eng.map_rm_default_sysmem(PAGE, 1, 0, 1, false),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
     }
 

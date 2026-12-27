@@ -3890,6 +3890,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let raw_sdm = unsafe { nv_rs_gm107_gpc_sdm() };
         let sdm = if raw_sdm != 0 && (-16..=16).contains(&raw_sdm) {
             (raw_sdm as i8) as u8
+        } else if let Some(c) = vf_curve {
+            c.full.gpc_sdm
         } else if gpc_n == 39 {
             0x0du8
         } else {
@@ -7736,6 +7738,7 @@ struct Gm107K2200Gov {
     total_idle_ticks: u64,
     transitions: u64,
     applied_gpc_n: u32,
+    applied_gpc_sdm: u8,
     applied_pwm_duty: u32,
     vf_curve: Option<nv_rs_core::gpu::gm107_p0_boost::Gm107VfCurve>,
     thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard,
@@ -7761,6 +7764,7 @@ impl Gm107K2200Gov {
             total_idle_ticks: 0,
             transitions: 0,
             applied_gpc_n: 0,
+            applied_gpc_sdm: 0,
             applied_pwm_duty: 0,
             vf_curve: None,
             thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new(),
@@ -7796,6 +7800,7 @@ impl Gm107K2200Gov {
             total_idle_ticks: 0,
             transitions: 0,
             applied_gpc_n: core_target.gpc_n,
+            applied_gpc_sdm: core_target.gpc_sdm,
             applied_pwm_duty: core_target.pwm_duty,
             vf_curve,
             thermal: nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new(),
@@ -8253,6 +8258,7 @@ fn gm107_k2200_wake_if_idle(
     gov.thermal = nv_rs_core::gpu::gm107_p0_boost::Gm107ThermalGuard::new();
     gov.power_guard.reset();
     gov.applied_gpc_n = gov.core_target.gpc_n;
+    gov.applied_gpc_sdm = gov.core_target.gpc_sdm;
     gov.applied_pwm_duty = gov.core_target.pwm_duty;
     gov.idle_ticks = 0;
     gov.is_p0 = true;
@@ -8375,7 +8381,10 @@ fn gm107_k2200_live_vf_update(
     } else {
         thermal_pt
     };
-    if want.gpc_n != gov.applied_gpc_n || want.pwm_duty != gov.applied_pwm_duty {
+    if want.gpc_n != gov.applied_gpc_n
+        || want.gpc_sdm != gov.applied_gpc_sdm
+        || want.pwm_duty != gov.applied_pwm_duty
+    {
         if nv_rs_core::gpu::gm107_p0_boost::slide_gm107_k2200_vf_point(
             &mut McRegisters(g),
             want,
@@ -8384,6 +8393,7 @@ fn gm107_k2200_live_vf_update(
         .is_ok()
         {
             gov.applied_gpc_n = want.gpc_n;
+            gov.applied_gpc_sdm = want.gpc_sdm;
             gov.applied_pwm_duty = want.pwm_duty;
             let reasons = if gov.thermal.is_throttled() {
                 nv_rs_core::gpu::thermal_power::CLOCK_REASON_SW_THERMAL

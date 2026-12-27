@@ -7031,6 +7031,7 @@ unsafe fn read_vbios_facts(
         // A record from an earlier activation must not survive a failed read below.
         facts.perf_test_spec = None;
         facts.vbios_fan_cooler_built = None;
+        facts.vbios_fan_max_duty_pct = None;
         facts.maxwell_sci_fan_inverted = None;
         facts.volt_legacy_block = None;
         if thermal_channel.is_some() {
@@ -7072,6 +7073,8 @@ unsafe fn read_vbios_facts(
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
             facts.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
+            facts.vbios_fan_max_duty_pct =
+                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(try_rd);
             facts.maxwell_sci_fan_inverted =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd);
             vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
@@ -7230,6 +7233,21 @@ unsafe fn read_vbios_facts(
                         nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd)
                     });
                     acpi_cache.clear_failed_page();
+                    let acpi_fan_max_duty =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_max_duty_pct(
+                            |addr| acpi_cache.read32(addr, acpi_fetch),
+                        );
+                    let acpi_fan_max_duty = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_fan_max_duty
+                    };
+                    facts.vbios_fan_max_duty_pct = acpi_fan_max_duty.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(
+                            try_rd,
+                        )
+                    });
+                    acpi_cache.clear_failed_page();
                     let acpi_fan_inv =
                         nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(|addr| {
                             acpi_cache.try_read32(addr, acpi_fetch)
@@ -7337,6 +7355,10 @@ unsafe fn read_vbios_facts(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                 facts.vbios_fan_cooler_built =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
+                facts.vbios_fan_max_duty_pct =
+                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(
+                        try_rd,
+                    );
                 facts.maxwell_sci_fan_inverted =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd);
                 vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);

@@ -2757,6 +2757,17 @@ const fn rpm_ratio_to_level_fxp16(num: u32, den: u32) -> u32 {
     (q + if r > (d >> 1) { 1 } else { 0 }) as u32
 }
 
+#[inline]
+const fn scale_pwm_fxp16_by_max_duty(fxp16: u32, vbios_max_duty_pct: Option<u8>) -> u32 {
+    match vbios_max_duty_pct {
+        Some(pct) if pct > 0 && pct < 100 => {
+            let max_fxp16 = pwm_ratio_to_level_fxp16(pct as u32, 100);
+            pwm_ratio_to_level_fxp16(fxp16, max_fxp16)
+        }
+        _ => fxp16,
+    }
+}
+
 /// Stock `_nv027022rm` (`0x465b70..0x465bb2`) PWM-to-`UFXP16_16` level ratio:
 /// `((num << 16) + (den >> 1)) / den`.
 #[inline]
@@ -2814,6 +2825,23 @@ pub fn fan_cooler_get_status_with_pmu(
     live_fan_pwm_fxp16: Option<u32>,
     cooler_identity: Option<crate::gpu::fan_cooler::LiveFanCoolerIdentity>,
     pmu_status: Option<crate::gpu::fan_cooler::LivePmuFanStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    fan_cooler_get_status_with_pmu_and_max_duty(
+        live_fan_pwm_fxp16,
+        cooler_identity,
+        pmu_status,
+        None,
+        params,
+    )
+}
+
+#[inline(never)]
+pub fn fan_cooler_get_status_with_pmu_and_max_duty(
+    live_fan_pwm_fxp16: Option<u32>,
+    cooler_identity: Option<crate::gpu::fan_cooler::LiveFanCoolerIdentity>,
+    pmu_status: Option<crate::gpu::fan_cooler::LivePmuFanStatus>,
+    vbios_max_duty_pct: Option<u8>,
     params: &mut [u8],
 ) -> NvStatus {
     use crate::rmapi::r620_translate::{SIZE_580_FAN_COOLER_STATUS, SIZE_620_FAN_COOLER_STATUS};
@@ -2934,7 +2962,10 @@ pub fn fan_cooler_get_status_with_pmu(
                         None
                     }
                 }
-                None if control_unit == 1 => Some((0, 0x1_0000, fxp16, fxp16)),
+                None if control_unit == 1 => {
+                    let level = scale_pwm_fxp16_by_max_duty(fxp16, vbios_max_duty_pct);
+                    Some((0, 0x1_0000, level, level))
+                }
                 _ => None,
             };
             params[entry_base] = eff.host_type;
@@ -2958,9 +2989,10 @@ pub fn fan_cooler_get_status_with_pmu(
             }
         }
         None => {
+            let level = scale_pwm_fxp16_by_max_duty(fxp16, vbios_max_duty_pct);
             put(params, entry_base, FAN_COOLER_TYPE_ACTIVE_PWM);
-            put(params, legacy_curr_off, fxp16); // legacy levelCurrent
-            put(params, legacy_target_off, fxp16); // legacy levelTarget
+            put(params, legacy_curr_off, level); // legacy levelCurrent
+            put(params, legacy_target_off, level); // legacy levelTarget
         }
     }
     status::OK
@@ -8113,6 +8145,28 @@ pub fn try_read_prom_vbios_fan_pwm_inverted(rd32: impl FnMut(u64) -> Option<u32>
 /// has type `1` or `2` (passive/headless boards).
 /// `None`: no `BIT 'P'` v2 token, an invalid/truncated table, or an oversized table with a cooler.
 #[inline(never)]
+pub fn try_read_prom_vbios_fan_cooler_max_duty_pct(
+    rd32: impl FnMut(u64) -> Option<u32>,
+) -> Option<u8> {
+    let mut status = PromReadStatus::default();
+    let max_duty = read_prom_vbios_fan_cooler_max_duty_pct(status.reader(rd32));
+    if status.failed {
+        return None;
+    }
+    max_duty
+}
+
+#[inline(never)]
+pub fn read_prom_vbios_fan_cooler_max_duty_pct(mut rd32: impl FnMut(u64) -> u32) -> Option<u8> {
+    const FAN_COOLER_SLOT: u32 = 22 * 4;
+    const MIN_TOKEN_BYTES: u32 = FAN_COOLER_SLOT + 4;
+
+    let locate = prom_bit_perf_group(&mut rd32, MIN_TOKEN_BYTES)??;
+    let coolers = PerfGroupTable::at_slot(&mut rd32, locate, FAN_COOLER_SLOT)??;
+    coolers.fan_cooler_max_duty_pct(&mut rd32)
+}
+
+#[inline(never)]
 pub fn read_prom_vbios_fan_cooler_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
     const FAN_COOLER_SLOT: u32 = 22 * 4;
     const MIN_TOKEN_BYTES: u32 = FAN_COOLER_SLOT + 4;
@@ -8435,6 +8489,41 @@ impl PerfGroupTable {
             entry += self.entry_size;
         }
         Some(built)
+    }
+
+    /// Reads the board's maximum PWM duty (percent, entry byte `+3`, `_nv013029rm`) from the
+    /// first valid active Fan Cooler Table entry. Returns `None` when absent or outside `1..=100`.
+    fn fan_cooler_max_duty_pct(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<u8> {
+        const MAX_FAN_SLOTS: u32 = 32;
+        if self.version & 0xf0 != 0x10
+            || self.header_size < 4
+            || self.entry_size < 0x16
+            || !crate::gpu::rom_bit::table_extent_fits(
+                PROM_BYTES as usize,
+                self.ptr as usize,
+                self.header_size as usize,
+                self.entry_size as usize,
+                self.count as usize,
+            )
+        {
+            return None;
+        }
+        let mut entry = self.ptr + self.header_size;
+        for _ in 0..self.count {
+            if matches!(prom_u8(rd32, entry), 1 | 2) {
+                if self.count > MAX_FAN_SLOTS {
+                    return None;
+                }
+                let rpm = prom_u32(rd32, entry + 14);
+                if (rpm & 0xffff) > (rpm >> 16) {
+                    return None;
+                }
+                let max_pct = prom_u8(rd32, entry + 3);
+                return (1..=100).contains(&max_pct).then_some(max_pct);
+            }
+            entry += self.entry_size;
+        }
+        None
     }
 }
 
@@ -12831,6 +12920,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(translated, b_st620);
+
+        // Legacy fallback without PMU status scales PWM by VBIOS max_duty_pct (`BIT 'P' +0x58`
+        // entry byte `+3`, `_nv027022rm`): EVGA GTX 750 Ti 60/200 (30%) with max=75% -> 40%.
+        let pwm_30 = pwm_ratio_to_level_fxp16(60, 200);
+        assert_eq!(pwm_30, 0x4ccd);
+        let mut s75 = [0u8; 776];
+        put(&mut s75, 4, 1);
+        assert_eq!(
+            fan_cooler_get_status_with_pmu_and_max_duty(
+                Some(pwm_30),
+                None,
+                None,
+                Some(75),
+                &mut s75
+            ),
+            status::OK
+        );
+        let lvl75 = get(&s75, 0x10);
+        assert_eq!(lvl75, 0x6667); // ~40.001% -> 40%
+        assert_eq!(get(&s75, 0x18), lvl75);
+        for max_opt in [Some(100), Some(0), None] {
+            let mut s100 = [0u8; 776];
+            put(&mut s100, 4, 1);
+            assert_eq!(
+                fan_cooler_get_status_with_pmu_and_max_duty(
+                    Some(pwm_30),
+                    None,
+                    None,
+                    max_opt,
+                    &mut s100
+                ),
+                status::OK
+            );
+            assert_eq!(get(&s100, 0x10), pwm_30);
+            assert_eq!(get(&s100, 0x18), pwm_30);
+        }
 
         for (rpm_curr, rpm_target, exp_curr, exp_target) in [
             (0, 0, 0, 0),

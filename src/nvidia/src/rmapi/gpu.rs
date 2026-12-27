@@ -3281,6 +3281,8 @@ pub struct GpuFacts {
     /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
     /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
     pub vbios_fan_cooler_built: Option<bool>,
+    /// Maximum fan PWM duty (percent, `1..=100`) from `BIT 'P' +0x58` entry byte `+3`.
+    pub vbios_fan_max_duty_pct: Option<u8>,
     /// Primary active cooler PWM polarity from VBIOS DCB 4.1 GPIO (`true` = active-low).
     pub vbios_fan_pwm_inverted: bool,
     /// Live fan PWM duty, encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
@@ -3666,6 +3668,7 @@ impl GpuFacts {
             vbios_volt3x_built: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
+            vbios_fan_max_duty_pct: None,
             vbios_fan_pwm_inverted: false,
             live_fan_pwm_fxp16: None,
             live_fan_cooler_identity: None,
@@ -17910,12 +17913,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params,
             ),
             // 0x2080852f `_nv057639rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (776 B R580 / 844 B R620).
-            ctrl_ext2::CMD_THERM_852F => crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu(
-                gpu.live_fan_pwm_fxp16,
-                gpu.live_fan_cooler_identity,
-                gpu.live_fan_pmu_status,
-                params,
-            ),
+            ctrl_ext2::CMD_THERM_852F => {
+                crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu_and_max_duty(
+                    gpu.live_fan_pwm_fxp16,
+                    gpu.live_fan_cooler_identity,
+                    gpu.live_fan_pmu_status,
+                    gpu.vbios_fan_max_duty_pct,
+                    params,
+                )
+            }
             // 0x20808530 `_nv057637rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_CONTROL (912 B).
             ctrl_ext4::CMD_THERM_8530 => crate::rmapi::nvml_ctrl::fan_cooler_get_control(
                 gpu.live_fan_cooler_identity,

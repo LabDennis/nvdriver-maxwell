@@ -3235,6 +3235,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
     };
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == ChipId::Gm107 {
+        let early_pci_device = lease.device().unwrap_or(0);
+        if gm107_gddr5_has_pending_candidate(pci, lease, early_pci_device) {
+            // Replay any pending GDDR5 baseline in recovery-only (`Stock`) mode before
+            // unrelated startup failures (VRAM/FECS/activation/ELCG) can bypass recovery.
+            let _ = apply_gm107_gddr5_timings(
+                pci,
+                lease,
+                early_pci_device,
+                nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock,
+            );
+        }
+    }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
@@ -3779,20 +3793,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_elcg_err: Option<i32> = None;
                 #[cfg(not(nv_rs_edu_guest))]
-                let (gm107_gddr5_saved, gm107_gddr5_err) =
-                    if gm107_elcg_err.is_none() && profile.id == ChipId::Gm107 {
-                        match apply_gm107_gddr5_timings(
-                            pci,
-                            lease,
-                            pci_device,
-                            gm107_gddr5_profile,
-                        ) {
-                            Ok(saved) => (saved, None),
-                            Err(err) => (None, Some(err)),
-                        }
+                let (gm107_gddr5_saved, gm107_gddr5_err) = if profile.id == ChipId::Gm107 {
+                    let effective_gddr5_profile = if gm107_elcg_err.is_some() {
+                        nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
                     } else {
-                        (None, None)
+                        gm107_gddr5_profile
                     };
+                    match apply_gm107_gddr5_timings(
+                        pci,
+                        lease,
+                        pci_device,
+                        effective_gddr5_profile,
+                    ) {
+                        Ok(saved) => (saved, None),
+                        Err(err) => (None, Some(err)),
+                    }
+                } else {
+                    (None, None)
+                };
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_gddr5_err: Option<i32> = None;
                 if let Some(err) = gm107_elcg_err.or(gm107_gddr5_err) {

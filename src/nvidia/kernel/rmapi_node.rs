@@ -17719,9 +17719,9 @@ fn legacy_memory_report(
         total: vram_total_bytes,
         free: heap_size.saturating_sub(used),
         largest_free,
-        movable: 0,
         move_max: 0,
-        movable_known: false,
+        stay: [0; nv_rs_core::rmapi::memory::Stay::COUNT + 1],
+        stay_known: false,
     })
 }
 
@@ -17730,7 +17730,7 @@ fn legacy_memory_report(
 fn legacy_memory_report_handles_reserved_fragmented_and_invalid() {
     use nv_rs_core::rmapi::memory::Extent;
     let total = 4 * 1024 * 1024 * 1024u64;
-    // Reserved VRAM shrinks video region; free/largest_free reflect fragmentation; movable_known is false.
+    // Reserved VRAM shrinks video region; free/largest_free reflect fragmentation; stay_known is false.
     let r = legacy_memory_report(
         total,
         Some(Extent {
@@ -17743,9 +17743,9 @@ fn legacy_memory_report_handles_reserved_fragmented_and_invalid() {
     assert_eq!(r.total, total);
     assert_eq!(r.free, (total - 0x0400_0000) - 0x0100_0000);
     assert_eq!(r.largest_free, 0x8000_0000);
-    assert_eq!(r.movable, 0);
+    assert_eq!(r.stay, [0; nv_rs_core::rmapi::memory::Stay::COUNT + 1]);
     assert_eq!(r.move_max, 0);
-    assert!(!r.movable_known);
+    assert!(!r.stay_known);
 
     // Invalid extents, zero total, missing video, or missing stats return None.
     assert!(legacy_memory_report(0, Some(Extent { base: 0, last: 1 }), Some((0, 1))).is_none());

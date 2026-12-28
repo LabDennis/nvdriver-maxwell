@@ -3777,15 +3777,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_elcg_err: Option<i32> = None;
                 #[cfg(not(nv_rs_edu_guest))]
-                let (gm107_cg_saved, gm107_cg_err) =
-                    if gm107_elcg_err.is_none() && profile.id == ChipId::Gm107 {
-                        match apply_gm107_cg(pci, lease, pci_device, gm107_cg_mode) {
-                            Ok(saved) => (saved, None),
-                            Err(err) => (None, Some(err)),
-                        }
+                let (gm107_cg_saved, gm107_cg_err) = if profile.id == ChipId::Gm107 {
+                    let effective_cg_mode = if gm107_elcg_err.is_some() {
+                        nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::Off
                     } else {
-                        (None, None)
+                        gm107_cg_mode
                     };
+                    match apply_gm107_cg(pci, lease, pci_device, effective_cg_mode) {
+                        Ok(saved) => (saved, None),
+                        Err(err) => (None, Some(err)),
+                    }
+                } else {
+                    (None, None)
+                };
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_cg_err: Option<i32> = None;
                 if let Some(err) = gm107_elcg_err.or(gm107_cg_err) {
@@ -4752,8 +4756,7 @@ fn gm107_cg_has_pending_candidate(
         return true;
     };
     // SAFETY: `pci` is the live PCI device token for this open GPU lease.
-    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
-    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
+    let dsn = sanitize_pci_dsn(unsafe { nv_rs_pci_dsn(pci) });
     let _lock = Gm107CgLockGuard::lock();
     // SAFETY: `GM107_CG_LOCK` prevents concurrent mutation while inspecting `GM107_CG_RECOVERY`.
     let slots = unsafe { &*GM107_CG_RECOVERY.0.get() };

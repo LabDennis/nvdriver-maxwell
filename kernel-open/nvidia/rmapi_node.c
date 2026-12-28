@@ -1403,12 +1403,13 @@ MODULE_PARM_DESC(wb_highorder_pool_mb,
 
 /*
  * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
- * unlocked; pass 0x211 to also opt into PCIe P2P Atomics).
+ * unlocked; 0x211 = Read+Write+Atomics; 0x410 = direct BAR1 Write-only;
+ * 0x411 = direct BAR1 Read+Write).
  */
 static unsigned int force_p2p = 0x11;
 module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
-                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
+                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics; 0x410 = direct BAR1 Write-only; 0x411 = direct BAR1 Read+Write)");
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
 
 /*

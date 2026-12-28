@@ -28,17 +28,64 @@ pub const MAX_GPUS: usize = 32;
 pub const INVALID_ID: u32 = 0xffff_ffff;
 /// `NV0000_CTRL_GPU_ATTACH_ALL_PROBED_IDS`.
 pub const ATTACH_ALL_PROBED: u32 = 0xffff;
+/// `NV_REG_STR_CL_FORCE_P2P_READ_ENABLE` (`0x01`).
+pub const FORCE_P2P_READ_BIT: u32 = 0x01;
+/// `NV_REG_STR_CL_FORCE_P2P_WRITE_ENABLE` (`0x10`).
+pub const FORCE_P2P_WRITE_BIT: u32 = 0x10;
 /// Default `force_p2p` override bitmask (`0x11` = PCIe BAR1 P2P Read + Write unlocked).
-pub const FORCE_P2P_DEFAULT: u32 = 0x11;
+pub const FORCE_P2P_DEFAULT: u32 = FORCE_P2P_READ_BIT | FORCE_P2P_WRITE_BIT;
 /// Opt-in bit in `force_p2p` (`0x211`) to advertise PCIe P2P Atomics (`NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED`).
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
-/// Opt-in bit in `force_p2p` (`0x411`) to enable direct PCIe BAR1 P2P via `dma_map_resource`
-/// on chips without the `0x139000` P2P mailbox (e.g. GM107) and/or behind a translating IOMMU.
+/// Opt-in bit in `force_p2p` (`0x410` Write-only / `0x411` Read+Write) to enable direct PCIe BAR1
+/// P2P via `dma_map_resource` on chips without the `0x139000` P2P mailbox (e.g. GM107) and/or
+/// behind a translating IOMMU.
 pub const FORCE_P2P_BAR1_DIRECT: u32 = 0x400;
-/// Full admission mask required for `dma_map_resource`-backed direct BAR1 PCIe P2P (`0x411`).
+/// Minimum admission mask for write-only `dma_map_resource`-backed direct BAR1 PCIe P2P (`0x410`).
+pub const FORCE_P2P_BAR1_DIRECT_WRITE_MASK: u32 = FORCE_P2P_BAR1_DIRECT | FORCE_P2P_WRITE_BIT;
+/// Full admission mask for read+write `dma_map_resource`-backed direct BAR1 PCIe P2P (`0x411`).
 pub const FORCE_P2P_BAR1_DIRECT_MASK: u32 = FORCE_P2P_DEFAULT | FORCE_P2P_BAR1_DIRECT;
+/// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_WRITES_SUPPORTED` (bit 0).
+pub const P2P_CAPS_WRITES_SUPPORTED: u32 = 1 << 0;
+/// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_READS_SUPPORTED` (bit 1).
+pub const P2P_CAPS_READS_SUPPORTED: u32 = 1 << 1;
+/// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PROP_SUPPORTED` (bit 2).
+pub const P2P_CAPS_PROP_SUPPORTED: u32 = 1 << 2;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
+/// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PCI_SUPPORTED` (bit 6).
+pub const P2P_CAPS_PCI_SUPPORTED: u32 = 1 << 6;
+
+/// Returns `true` when `force_p2p` requests `dma_map_resource`-backed direct BAR1 PCIe P2P
+/// (`0x410` Write-only or `0x411` Read+Write; partial masks such as `0x400`/`0x401` are rejected).
+pub const fn direct_bar1_force_p2p_enabled(force_p2p: u32) -> bool {
+    (force_p2p & FORCE_P2P_BAR1_DIRECT_WRITE_MASK) == FORCE_P2P_BAR1_DIRECT_WRITE_MASK
+}
+
+fn pcie_p2p_rw_caps(system: &dyn SystemView) -> (bool, bool) {
+    let fp = system.force_p2p();
+    if (fp & FORCE_P2P_DEFAULT) == 0 {
+        (true, true)
+    } else {
+        (
+            (fp & FORCE_P2P_READ_BIT) != 0,
+            (fp & FORCE_P2P_WRITE_BIT) != 0,
+        )
+    }
+}
+
+fn pcie_peer_caps_bits(system: &dyn SystemView) -> (u32, bool, bool) {
+    let (reads, writes) = pcie_p2p_rw_caps(system);
+    let peer_caps = P2P_CAPS_PROP_SUPPORTED
+        | P2P_CAPS_PCI_SUPPORTED
+        | if writes { P2P_CAPS_WRITES_SUPPORTED } else { 0 }
+        | if reads { P2P_CAPS_READS_SUPPORTED } else { 0 }
+        | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
+            P2P_CAPS_ATOMICS_SUPPORTED
+        } else {
+            0
+        };
+    (peer_caps, reads, writes)
+}
 
 pub const CMD_BUILD_VERSION: u32 = 0x101;
 pub const CMD_SYSTEM_CPU_INFO: u32 = 0x102;
@@ -1173,18 +1220,26 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             }
         } else if all_p2p_allowed {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
-            // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
+            // WRITES (0x1) | READS (0x2) | PROP (0x4) | PCI (0x40) = 0x47; no LOOPBACK (0x20).
+            // `force_p2p=0x410` (write-only) clears READS -> 0x45 and marks status[INDEX_READ]=5.
             // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
-            let atomics = (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0;
-            let peer_caps = 0x47
-                | if atomics {
-                    P2P_CAPS_ATOMICS_SUPPORTED
-                } else {
-                    0
-                };
+            let (peer_caps, reads, writes) = pcie_peer_caps_bits(system);
             put(params, 0x84, peer_caps);
-            const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
-            for (i, &b) in PEER_STATUS.iter().enumerate() {
+            let peer_status: [u8; 12] = [
+                if reads { 0 } else { 5 },
+                if writes { 0 } else { 5 },
+                5,
+                5,
+                0,
+                5,
+                0,
+                5,
+                5,
+                0,
+                0,
+                0,
+            ];
+            for (i, &b) in peer_status.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
         } else {
@@ -1673,8 +1728,7 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             };
             let idx = a * 8 + b;
             if id_a == id_b {
-                let direct_bar1 =
-                    (system.force_p2p() & FORCE_P2P_BAR1_DIRECT_MASK) == FORCE_P2P_BAR1_DIRECT_MASK;
+                let direct_bar1 = direct_bar1_force_p2p_enabled(system.force_p2p());
                 let loopback = if system.lacks_p2p_mailbox(id_a) && !direct_bar1 {
                     0
                 } else {
@@ -1700,12 +1754,7 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                     put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
                     put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
                 } else if system.pcie_p2p_allowed(id_a, id_b) {
-                    let peer_caps = 0x47
-                        | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
-                            P2P_CAPS_ATOMICS_SUPPORTED
-                        } else {
-                            0
-                        };
+                    let (peer_caps, _, _) = pcie_peer_caps_bits(system);
                     put(params, 72 + 4 * idx, peer_caps);
                 }
             }
@@ -2911,6 +2960,60 @@ pub(crate) mod tests {
         assert_eq!(get(&vl, 12), INVALID_ID);
         assert_eq!(get(&vl, 3 * 36), 0xb300);
         assert_eq!(get(&vl, 3 * 36 + 4), INVALID_ID);
+    }
+
+    #[test]
+    fn p2p_get_caps_v2_and_matrix_force_p2p_write_only() {
+        struct TwoGm107WriteOnly;
+        impl SystemView for TwoGm107WriteOnly {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                let ids = [0x3900, 0x3a00];
+                ids.get(index).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: index as u32,
+                    device_instance: index as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn force_p2p(&self) -> u32 {
+                FORCE_P2P_BAR1_DIRECT_WRITE_MASK
+            }
+            fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
+                true
+            }
+            fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+                gpu_a != gpu_b && direct_bar1_force_p2p_enabled(self.force_p2p())
+            }
+        }
+
+        let mut buf = [0u8; 176];
+        put(&mut buf, 0, 0x3900);
+        put(&mut buf, 4, 0x3a00);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&TwoGm107WriteOnly, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0x45); // WRITES (0x01) | PROP (0x04) | PCI (0x40)
+        assert_eq!(&buf[0x90..0x9c], &[5, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0]);
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 4, 0);
+        put(&mut mat, 8, 0x3900);
+        put(&mut mat, 12, 0x3a00);
+        assert_eq!(p2p_caps_matrix(&TwoGm107WriteOnly, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72), 0x67);
+        assert_eq!(get(&mat, 72 + 4), 0x45);
+        assert_eq!(get(&mat, 72 + 4 * 8), 0x45);
+        assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
     }
 
     /// `CliGetSystemP2pCaps` (580.178.04 `client_resource.c:391-428`): `gpuCount * gpuCount` words of each table, the

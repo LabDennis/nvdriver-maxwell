@@ -303,14 +303,14 @@ impl GpuTable {
             && !self.has_translating_iommu(gpu_b)
     }
     /// Returns `true` when `dma_map_resource`-backed direct BAR1 PCIe P2P is enabled for two
-    /// non-GSP-RM GPUs: either explicitly via `FORCE_P2P_BAR1_DIRECT_MASK` (`0x411`), or via
-    /// `sli_over_pcie` for two GPUs sharing the same non-zero PCI device ID.
+    /// non-GSP-RM GPUs: either explicitly via `FORCE_P2P_BAR1_DIRECT_WRITE_MASK` (`0x410`
+    /// Write-only) / `FORCE_P2P_BAR1_DIRECT_MASK` (`0x411` Read+Write), or via `sli_over_pcie`
+    /// for two GPUs sharing the same non-zero PCI device ID.
     /// GSP-RM (GA10x+) GPUs use the raw BAR1 path in `gsp_route::ga10x_peer_bar1` and must
     /// never be admitted behind a translating IOMMU by `FORCE_P2P_BAR1_DIRECT`.
     pub fn pcie_direct_bar1_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        let required = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
         gpu_a != gpu_b
-            && ((self.force_p2p & required) == required
+            && (crate::rmapi::client::direct_bar1_force_p2p_enabled(self.force_p2p)
                 || (self.sli_over_pcie && self.same_pci_device_id(gpu_a, gpu_b)))
             && !self.uses_gsp_rm_for(gpu_a)
             && !self.uses_gsp_rm_for(gpu_b)
@@ -1623,9 +1623,16 @@ mod tests {
         assert_eq!(table.add(make_gpu(0x04, 0)), Ok(0));
         assert_eq!(table.add(make_gpu(0x17, 1)), Ok(1));
 
+        table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT;
+        assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
+
         table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT | 0x01;
         assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));
         assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
+
+        table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_WRITE_MASK;
+        assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));
+        assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
 
         table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
         assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));

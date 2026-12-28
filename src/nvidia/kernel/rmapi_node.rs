@@ -1866,8 +1866,8 @@ pub(crate) unsafe fn p2p_transport_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
-/// True when `force_p2p` includes the full `FORCE_P2P_BAR1_DIRECT_MASK` (`0x411`) or
-/// `sli_over_pcie` is enabled.
+/// True when `force_p2p` enables direct BAR1 P2P (`0x410` Write-only or `0x411` Read+Write)
+/// or `sli_over_pcie` is enabled.
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
 pub(crate) unsafe fn direct_bar1_p2p_requested() -> bool {
@@ -1877,8 +1877,8 @@ pub(crate) unsafe fn direct_bar1_p2p_requested() -> bool {
             return false;
         }
         let gpus = &(&*ptr).gpus;
-        let required = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
-        (gpus.force_p2p & required) == required || gpus.sli_over_pcie
+        nv_rs_core::rmapi::client::direct_bar1_force_p2p_enabled(gpus.force_p2p)
+            || gpus.sli_over_pcie
     }
 }
 
@@ -8324,9 +8324,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     .classes
                     .memory
                     .set_bar1_mappable_end(gpu_id, maxwell_bar1_bytes);
-                let required = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
                 let peer_max = if (&*node).gpus.sli_over_pcie
-                    || ((&*node).gpus.force_p2p & required) == required
+                    || nv_rs_core::rmapi::client::direct_bar1_force_p2p_enabled(
+                        (&*node).gpus.force_p2p,
+                    )
                 {
                     maxwell_bar1_bytes
                         .saturating_sub(nv_rs_core::rmapi::memory::BAR1_PEER_SMALL_RESERVE)
@@ -16798,8 +16799,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
 /// `force_p2p` or `sli_over_pcie` change so module-parameter ordering never affects placement.
 #[inline(never)]
 fn refresh_bar1_peer_windows(node: &mut Node) {
-    let required = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
-    let enabled = node.gpus.sli_over_pcie || (node.gpus.force_p2p & required) == required;
+    let enabled = node.gpus.sli_over_pcie
+        || nv_rs_core::rmapi::client::direct_bar1_force_p2p_enabled(node.gpus.force_p2p);
     let count = node.classes.memory.bar1_mappable_entries().len();
     for i in 0..count {
         let (gpu_id, end, _) = node.classes.memory.bar1_mappable_entries()[i];

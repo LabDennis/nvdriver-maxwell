@@ -185,7 +185,12 @@ struct nv_rs_rm_free_cmd {
 
 struct nv_rs_kms_bar1_revoker {
 	struct list_head link;
-	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
+	int (*revoke)(struct nv_rs_kms_bar1_revoker *rev, unsigned long deadline,
+		      bool permanent);
+	int (*commit)(struct nv_rs_kms_bar1_revoker *rev, bool permanent,
+		      bool has_deadline, unsigned long deadline);
+	int (*restore)(struct nv_rs_kms_bar1_revoker *rev, bool has_deadline,
+		       unsigned long deadline);
 };
 
 struct nv_rs_kms_memory {
@@ -202,7 +207,12 @@ struct nv_rs_kms_memory {
 	u64 bar1_cookie;
 	struct mutex bar1_lock;
 	bool bar1_revoked;
+	bool bar1_suspended;
+	bool bar1_peer_suspended;
 	bool bar1_zap_done;
+	bool bar1_drain_failed;
+	u64 bar1_revoke_pass;
+	u64 bar1_restore_done_pass;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
 	u32 rm_mem_handle;
@@ -347,15 +357,21 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	/* 0 and the caps (os_device_ptr set) of a GPU that nvidia_rs has bound and whose removal has not begun, without
+	 * opening it; else -ENODEV. An open_device() error does not tell whether the GPU is there. */
+	int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      7U
+#define NV_RS_KMS_ABI_VERSION      8U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
 u16 nv_rs_device_file_initial_mode(void);
+/* True while the core module still records that the last teardown of this GPU confirmed the
+ * firmware stopped and has not yet settled its parked buffers with that verdict. */
+bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

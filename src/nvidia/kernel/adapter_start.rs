@@ -3256,12 +3256,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         if gm107_gddr5_has_pending_candidate(pci, lease, early_pci_device) {
             // Replay any pending GDDR5 baseline in recovery-only (`Stock`) mode before
             // unrelated startup failures (VRAM/FECS/activation/ELCG) can bypass recovery.
-            let _ = apply_gm107_gddr5_timings(
+            apply_gm107_gddr5_timings(
                 pci,
                 lease,
                 early_pci_device,
                 nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock,
-            );
+            )?;
         }
     }
 
@@ -5340,7 +5340,10 @@ fn apply_gm107_gddr5_timings(
                 return Ok(None);
             }
             // SAFETY: Caller holds the runtime park session for `lease`; BAR0 remains mapped until guard drop.
-            guard = unsafe { lease.lock_register_io() }?;
+            guard = match unsafe { lease.lock_register_io() } {
+                Ok(g) => g,
+                Err(_) => return Ok(None),
+            };
         }
     }
     if !profile.writes_hardware() {

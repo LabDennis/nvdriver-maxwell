@@ -1070,6 +1070,31 @@ fn publish_pascal_hwmon_thermal_limits(gpu_id: u32, max_mc: i32, crit_mc: i32) {
     publish_hwmon_sample(gpu_id, &sample);
 }
 
+/// Replays retained Pascal hwmon thermal limits if legacy runtime activation succeeded before
+/// `nv_rs_hwmon_register` created the GPU's hwmon slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_hwmon_registered(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: `RmapiNodeLockGuard` serializes `RMAPI_NODE_PTR` and `facts` access;
+    // `nv_rs_hwmon_update_sample` takes only the leaf `sample_lock` (below `rmapi_node_lock`).
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        if let Some((max_mc, crit_mc)) = (*node_ptr)
+            .gpus
+            .facts(gpu_id)
+            .and_then(|f| f.pascal_hwmon_limits)
+        {
+            publish_pascal_hwmon_thermal_limits(gpu_id, max_mc, crit_mc);
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn invalidate_voltage_for_hwmon(gpu_id: u32) {
     #[cfg(not(test))]
@@ -6499,6 +6524,7 @@ unsafe fn finish_node_after_engine_retirement(
         facts.gp104_topology = None;
         facts.gr_pes = None;
         facts.maxwell_thermal_limits = None;
+        facts.pascal_hwmon_limits = None;
         clear_live_fan_slot(Some(facts), gpu_id);
     } else {
         clear_live_fan_slot(None, gpu_id);
@@ -9714,6 +9740,27 @@ fn pascal_hwmon_thermal_limits_publish_only_limit_bits() {
         assert_eq!(sample.temp_max_mc, 93_000);
         assert_eq!(sample.temp_crit_mc, 96_000);
     });
+
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    // SAFETY: Serial kernel-unit test owns `test_node`.
+    unsafe {
+        let gpu_id = add_test_gpu(node, 1, 0x1bb1, 0x1340_00a1);
+        (*node).gpus.facts_mut(gpu_id).unwrap().pascal_hwmon_limits = Some((93_000, 96_000));
+        TEST_HWMON_SAMPLE.with(|last| *last.borrow_mut() = None);
+        nv_rs_rmapi_hwmon_registered(gpu_id);
+        TEST_HWMON_SAMPLE.with(|last| {
+            let sample = last.borrow().clone().expect("replayed sample published");
+            assert_eq!(sample.valid_mask, VALID_TEMP_MAX | VALID_TEMP_CRIT);
+            assert_eq!(sample.temp_max_mc, 93_000);
+            assert_eq!(sample.temp_crit_mc, 96_000);
+        });
+
+        (*node).gpus.facts_mut(gpu_id).unwrap().pascal_hwmon_limits = None;
+        TEST_HWMON_SAMPLE.with(|last| *last.borrow_mut() = None);
+        nv_rs_rmapi_hwmon_registered(gpu_id);
+        TEST_HWMON_SAMPLE.with(|last| assert!(last.borrow().is_none()));
+    }
 }
 
 /// The on-demand poll serves a GP100 (Tesla P100) through the same indexed PTHERM
@@ -11410,6 +11457,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if retired_pages.is_ok()
             && let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id)
         {
+            facts.pascal_hwmon_limits = pascal_thermal_limits;
+            if let Some((max_mc, crit_mc)) = pascal_thermal_limits {
+                publish_pascal_hwmon_thermal_limits(gpu_id, max_mc, crit_mc);
+            }
             activate_live_fan_slot_locked(facts, gpu_id);
             if let Some(log) = (&mut *node).gpus.clock_log_mut(gpu_id) {
                 log.clear();
@@ -11437,9 +11488,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
             });
         }
         publish_bios_version(node_ptr, gpu_id, bios);
-        if let Some((max_mc, crit_mc)) = pascal_thermal_limits {
-            publish_pascal_hwmon_thermal_limits(gpu_id, max_mc, crit_mc);
-        }
         publish_vbios_thermal_device(
             node_ptr,
             gpu_id,

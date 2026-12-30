@@ -2878,10 +2878,13 @@ pub(crate) fn retry_retained_pascal_flush_dma(gpu_id: u32) -> bool {
                             target,
                             Some(PascalFlushOwnerState::RetainedConflict(page, second)),
                         );
+                        PascalFlushOwnerStore::unlock(flags);
                     } else {
-                        let _ = page;
+                        // The marker moved on: retain the page instead of freeing memory
+                        // the device may still DMA to.
+                        PascalFlushOwnerStore::unlock(flags);
+                        PascalFlushOwnerStore::retain_retiring(page);
                     }
-                    PascalFlushOwnerStore::unlock(flags);
                     drained = false;
                     break;
                 }
@@ -2961,8 +2964,9 @@ impl PascalFlushPage {
         }
         let slot = self.owner_slot;
         let pci = self.pci;
+        let gpu_id = self.gpu_id;
         match self.retire_unreserved(guard) {
-            Ok(()) => PascalFlushOwnerStore::transition_marker(slot, pci, 0, false, None)
+            Ok(()) => PascalFlushOwnerStore::transition_marker(slot, pci, gpu_id, false, None)
                 .map_err(|error| PascalFlushRetireFailure { error, owner: None }),
             Err(failure) => Err(failure),
         }

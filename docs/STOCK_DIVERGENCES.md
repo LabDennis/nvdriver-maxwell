@@ -5897,3 +5897,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a kernel client on Tesla P4 gets `NOT_SUPPORTED` when registering a `FLAG_NONSTALL_INTR` callback or an unrouted engine index.
 - **Code:** `src/nvidia/src/rmapi/event.rs` (`Source::SubdeviceOsNonstall`, `Table::construct`), `src/nvidia/src/rmapi/gpu.rs` (`event`).
 - **Status:** open.
+
+### SD-5121: GP104 and GP108 leave `live_volt_uv` unknown (`0`) instead of seeding GV100's 0.83 V boot voltage
+
+- **Stock:** 580.178.04 reports core voltage only when a real rail measurement is available; on Pascal boards without a voltage reading on this path (Volt 3.x, BIT `'P' +0x0c == 0`), it does not substitute another chip's boot voltage.
+- **nvdriver:** `GpuFacts::new` initializes `live_volt_uv` to `0` (unknown) for `(0x130, 0 | 4 | 8)` (GP100, GP104, GP108) instead of seeding GV100's `830_000` µV (0.83 V) boot default, so hwmon omits `in0_input` (`with_volt_uv`) until a real reading arrives.
+- **Why:** publishing GV100's 0.83 V constant on GP104/GP108 misreports a fabricated core voltage in hwmon/NVML on boards that have no voltage reading on this path.
+- **Stock's likely reason:** stock only populates `in0_input` / voltage telemetry from an active board voltage rail rather than a hardcoded GV100 seed.
+- **Suspect it when:** a GP104 or GP108 board omits hwmon `in0_input` or reports unknown voltage before a live Volt 3.x reading is wired up.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::new`, `live_volt_uv`, comment `stock divergence SD-5121`).
+- **Status:** open.

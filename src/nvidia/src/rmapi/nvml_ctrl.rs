@@ -7541,11 +7541,12 @@ fn write_vpstate_clocks(
     slot_stride: usize,
     value_count: usize,
     clocks: VbiosP0Clocks,
-    gv100: bool,
+    customer_boost_in_entry_one: bool,
 ) {
     let (base_mhz, boost_mhz, max_mhz, mclk_mhz) = resolve_vpstate_mhz(Some(clocks));
-    // GV100 lists the customer maximum in entry 1 and the turbo clock in entry 3.
-    let (entry_one, entry_three) = if gv100 {
+    // GV100 and Pascal VPState 2.0 list the customer maximum in entry 1 (`0x3f = 1`)
+    // and the turbo clock in entry 3 (`0x3e = 3`).
+    let (entry_one, entry_three) = if customer_boost_in_entry_one {
         (khz_to_mhz_u16(clocks.cuda_max_gpc_khz, max_mhz), boost_mhz)
     } else {
         (boost_mhz, max_mhz)
@@ -7614,7 +7615,7 @@ pub fn perf_vpstates_control_with_clocks(
 pub(crate) fn perf_vpstates_with_clocks(
     clocks: Option<VbiosP0Clocks>,
     info: bool,
-    gv100: bool,
+    customer_boost_in_entry_one: bool,
     params: &mut [u8],
 ) -> NvStatus {
     let (st, first, stride, slot, count) = if info {
@@ -7625,7 +7626,15 @@ pub(crate) fn perf_vpstates_with_clocks(
     if st == status::OK
         && let Some(clocks) = clocks
     {
-        write_vpstate_clocks(params, first, stride, slot, count, clocks, gv100);
+        write_vpstate_clocks(
+            params,
+            first,
+            stride,
+            slot,
+            count,
+            clocks,
+            customer_boost_in_entry_one,
+        );
     }
     st
 }
@@ -9559,22 +9568,30 @@ pub fn with_max_clocks(
     st
 }
 
-/// Whether the VBIOS of a GM107 board (`chip` as for [`read_prom_max_clocks`]) names no virtual
-/// P-state for NVML's "Max Customer Boost". In stock 580.178.04 this is byte 23 of the header of the
-/// Virtual P-state Table 1.0 (`_nv000272rm`): it needs a header of `0x18` bytes and must name a row
-/// with a P-state. The known GM107 images have a header of `0x17` bytes. `None` for another chip,
-/// another table or a failed read.
+/// Whether the VBIOS of a GM107 or GP102..GP108 board (`chip` as for [`read_prom_max_clocks`])
+/// names no virtual P-state for NVML's "Max Customer Boost".
+///
+/// On GM107 (Virtual P-state Table 1.0, `_nv000272rm`) this is header byte 23: it needs a header
+/// of `0x18` bytes and must name a row with a P-state. The known GM107 images have a `0x17`-byte
+/// header. On GP102..GP108 (Virtual P-state Table 2.0/2.1, `_nv013055rm` / `_nv013054rm`) this is
+/// header byte 11 (`cuda_idx`): it needs a header of at least 12 bytes and must name a row within
+/// `vbcnt` whose P-state byte is in `1..=0x0f`. `None` for another chip, another table or a
+/// failed read.
 #[inline(never)]
 pub fn read_prom_no_customer_boost(
     chip: [u32; 2],
     prom: impl FnMut(u64) -> Option<u32>,
 ) -> Option<bool> {
-    if chip != GM107 {
+    if !matches!(chip, GM107 | [0x130, 2 | 4 | 6..=8]) {
         return None;
     }
     let mut status = PromReadStatus::default();
     let mut rd32 = status.reader(prom);
-    let none = prom_no_customer_boost(&mut rd32);
+    let none = if chip == GM107 {
+        prom_no_customer_boost(&mut rd32)
+    } else {
+        prom_no_customer_boost_gp10x(&mut rd32)
+    };
     drop(rd32);
     status.finish(none)
 }
@@ -9582,6 +9599,49 @@ pub fn read_prom_no_customer_boost(
 fn prom_no_customer_boost(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
     let table = prom_vpstate_v10(rd32)?;
     Some(!table.names_pstate(rd32, 23))
+}
+
+fn prom_no_customer_boost_gp10x(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+    let tables = prom_perf_tables(rd32, 0x3c)?;
+    let vptr = adjust_prom_ptr(
+        tables.vpstate_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    )?;
+    if vptr + 11 > PROM_BYTES {
+        return None;
+    }
+    let vver = prom_u8(rd32, vptr);
+    let vhsz = u32::from(prom_u8(rd32, vptr + 1));
+    let vbsz = u32::from(prom_u8(rd32, vptr + 2));
+    let vbcnt = u32::from(prom_u8(rd32, vptr + 3));
+    let vcsz = u32::from(prom_u8(rd32, vptr + 4));
+    let vccnt = u32::from(prom_u8(rd32, vptr + 5));
+    if !matches!(vver, 0x20 | 0x21)
+        || vhsz < 11
+        || vptr.saturating_add(vhsz) > PROM_BYTES
+        || vbsz < 1
+        || vcsz < 4
+        || vbcnt > 32
+        || vccnt > 32
+    {
+        return None;
+    }
+    if vhsz < 12 {
+        return Some(true);
+    }
+    let cuda_idx = prom_u8(rd32, vptr + 11);
+    if u32::from(cuda_idx) >= vbcnt {
+        return Some(true);
+    }
+    let vstride = vbsz.saturating_add(vcsz.saturating_mul(vccnt));
+    let entry = vptr
+        .saturating_add(vhsz)
+        .saturating_add(u32::from(cuda_idx).saturating_mul(vstride));
+    if entry >= PROM_BYTES {
+        return None;
+    }
+    Some(!(1..=0x0f).contains(&prom_u8(rd32, entry)))
 }
 
 /// A Virtual P-state Table 1.0 with a header of a known size.
@@ -15612,6 +15672,58 @@ mod tests {
         assert_eq!(read(&header, GM107), None);
         assert_eq!(read(&VPSTATE_V10_HEADER, [0x110, 8]), None);
         assert_eq!(read_prom_no_customer_boost(GM107, |_| None), None);
+    }
+
+    #[test]
+    fn pascal_customer_boost_follows_vpstate_v20_byte_11() {
+        const GP104: [u32; 2] = [0x130, 4];
+        const GP108: [u32; 2] = [0x130, 8];
+        let image = |vhsz: u8, cuda_idx: u8, row1_pstate: u8, vbcnt: u8| {
+            let mut prom = prom_with_pstate40(0x50, 4, &[(0x0f, 0x0438)]);
+            prom[0x338..0x33c].copy_from_slice(&0x0440u32.to_le_bytes());
+            let mut hdr = [0xffu8; 18];
+            hdr[0] = 0x20;
+            hdr[1] = vhsz;
+            hdr[2] = 1; // vbsz
+            hdr[3] = vbcnt;
+            hdr[4] = 4; // vcsz
+            hdr[5] = 2; // vccnt (stride = 9)
+            hdr[6] = 0; // rated
+            hdr[7] = 1; // turbo
+            hdr[8] = 0; // boost
+            hdr[11] = cuda_idx;
+            let len = usize::from(vhsz);
+            prom[0x440..0x440 + len].copy_from_slice(&hdr[..len]);
+            let row0 = 0x440 + len;
+            prom[row0] = 0x0f;
+            prom[row0 + 9] = row1_pstate;
+            prom
+        };
+        let eval = |chip, prom: &[u8]| {
+            let mut rd = prom_reader(prom);
+            read_prom_no_customer_boost(chip, |at| Some(rd(at)))
+        };
+        // GP108 GT 1030 shape: byte 11 == 0xff -> no customer boost.
+        assert_eq!(eval(GP108, &image(18, 0xff, 0x0f, 2)), Some(true));
+        // Short 11-byte header omitting byte 11 -> no customer boost.
+        assert_eq!(eval(GP108, &image(11, 0x01, 0x0f, 2)), Some(true));
+        // GP104 Quadro P4000 shape: byte 11 == 1 pointing at P0 row -> customer boost present.
+        assert_eq!(eval(GP104, &image(18, 1, 0x0f, 2)), Some(false));
+        // byte 11 == 1 pointing at inactive (0xff) row -> no customer boost.
+        assert_eq!(eval(GP104, &image(18, 1, 0xff, 2)), Some(true));
+        // Out-of-range row index -> no customer boost.
+        assert_eq!(eval(GP104, &image(18, 2, 0x0f, 2)), Some(true));
+        // Entry past PROM end -> None.
+        let mut trunc = prom_with_pstate40(0x50, 4, &[(0x0f, 0x0438)]);
+        let at = PROM_BYTES as usize - 18;
+        trunc[0x338..0x33c].copy_from_slice(&(at as u32).to_le_bytes());
+        let mut big = std::vec![0u8; PROM_BYTES as usize];
+        big[..trunc.len()].copy_from_slice(&trunc);
+        big[at..at + 12].copy_from_slice(&[0x20, 18, 1, 2, 4, 2, 0, 1, 0, 0xff, 0xff, 1]);
+        assert_eq!(eval(GP104, &big), None);
+        // GP100 and read failure stay None.
+        assert_eq!(eval([0x130, 0], &image(18, 1, 0x0f, 2)), None);
+        assert_eq!(read_prom_no_customer_boost(GP104, |_| None), None);
     }
 
     /// Which Virtual P-state Tables fill Perf's container on Pascal and GV100. Every `Some` of a row with a

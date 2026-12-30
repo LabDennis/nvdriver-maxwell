@@ -124,6 +124,25 @@ const fn should_use_multi_lane(lanes: usize, bytes: u64, inflight_pushes: u32) -
                 && inflight_pushes >= SCRUB_MULTI_LANE_BACKLOG_PUSHES))
 }
 
+/// Bytes each lane but the last takes of a striped `wave`, rounded down to 4 KiB (at least 4 KiB).
+#[inline]
+fn stripe_share(wave: u64, lanes: usize) -> u64 {
+    ((wave / lanes as u64) & !0xfff).max(0x1000)
+}
+
+/// `(offset, len)` of lane `lane` in a striped `wave` across `lanes` lanes. The last lane takes the
+/// remainder so the lanes cover `wave` exactly.
+#[inline]
+fn stripe_span(wave: u64, lanes: usize, lane: usize) -> (u64, u64) {
+    let off = (lane as u64) * stripe_share(wave, lanes);
+    let len = if lane + 1 == lanes {
+        wave - off
+    } else {
+        stripe_share(wave, lanes)
+    };
+    (off, len)
+}
+
 /// Chunks of the last successful [`submit_range`]. Consumed by the caller before the next
 /// submit. 768 entries is 144 GiB on 3 lanes (192 GiB single-lane). Heaps above that fail the
 /// submit before any push. The PMA spec does not mention this channel limit.
@@ -1737,35 +1756,41 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         let seq = prev_global.wrapping_add(1).max(1);
         let covered = if use_multi && rem >= min_stripe {
             let wave = rem.min(wave_bytes);
-            let share = ((wave / lanes as u64) & !0xfff).max(0x1000);
+            let share = stripe_share(wave, lanes);
             if n >= NOTED_MAX {
+                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                 unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                 let _ = retire(g);
                 return Err(EINVAL);
             }
             if ring_dirty.iter().any(|&d| d) && inflight(g).is_ok_and(|f| f >= limit) {
                 if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
+                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                     unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                     let _ = retire(g);
                     return Err(e);
                 }
             }
             if let Err(e) = drain_for(g, 1, limit) {
+                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                 unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                 let _ = retire(g);
                 return Err(e);
             }
             let Some((dwords0, cov0)) = encode_scrub_push_at(cur, share, SCRUB_SEM_VA, seq) else {
+                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                 unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                 let _ = retire(g);
                 return Err(EINVAL);
             };
             if dwords0 == 0 || cov0 != share {
+                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                 unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                 let _ = retire(g);
                 return Err(EINVAL);
             }
             if let Err(e) = stage_push_lane0(g, dwords0, seq) {
+                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                 unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                 let _ = retire(g);
                 return Err(e);
@@ -1773,22 +1798,24 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
             ring_dirty[0] = true;
             let extra_n = g.scrub.extra_count as usize;
             for k in 0..extra_n {
-                let off = ((k + 1) as u64) * share;
-                let len = if k + 1 == extra_n { wave - off } else { share };
+                let (off, len) = stripe_span(wave, lanes, k + 1);
                 let Some((dw, cov)) =
                     encode_scrub_push_at(cur.wrapping_add(off), len, extra_sem_va(k), seq)
                 else {
+                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                     unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                     let _ = retire(g);
                     return Err(EINVAL);
                 };
                 if dw == 0 || cov != len {
+                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                     unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                     let _ = retire(g);
                     return Err(EINVAL);
                 }
                 let seed = !extra_seeded[k];
                 if let Err(e) = stage_push_extra(g, k, dw, seq, prev_global, seed) {
+                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                     unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                     let _ = retire(g);
                     return Err(e);
@@ -1812,6 +1839,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
             }
             if ring_dirty.iter().any(|&d| d) && inflight(g).is_ok_and(|f| f >= limit) {
                 if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
+                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                     unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                     let _ = retire(g);
                     return Err(e);
@@ -1838,6 +1866,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         // batch doorbells for all subsequent waves until the end of `submit_range`.
         if n == 0 {
             if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
+                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
                 unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
                 let _ = retire(g);
                 return Err(e);
@@ -1857,6 +1886,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         rem -= covered;
     }
     if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
+        // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
         unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
         let _ = retire(g);
         return Err(e);
@@ -2548,6 +2578,39 @@ pub(crate) mod tests {
         // Backlogged queue (>= 4 in flight) stripes eligible frees even when <= 1 GiB.
         assert!(should_use_multi_lane(3, 64 << 20, 4));
         assert!(!should_use_multi_lane(3, 0x10_0000, 16));
+    }
+
+    #[test]
+    fn stripe_span_covers_wave_exactly_across_lanes() {
+        // Full 384 MiB wave over 3 lanes: 128 MiB each.
+        let wave = 3 * SCRUB_LANE_CHUNK_BYTES;
+        assert_eq!(stripe_span(wave, 3, 0), (0, 128 << 20));
+        assert_eq!(stripe_span(wave, 3, 1), (128 << 20, 128 << 20));
+        assert_eq!(stripe_span(wave, 3, 2), (256 << 20, 128 << 20));
+
+        // 3 MiB + 4 KiB: shares round down to 1 MiB, the last lane takes the 4 KiB remainder.
+        let wave = (3 << 20) + 0x1000;
+        assert_eq!(stripe_span(wave, 3, 0), (0, 1 << 20));
+        assert_eq!(stripe_span(wave, 3, 1), (1 << 20, 1 << 20));
+        assert_eq!(stripe_span(wave, 3, 2), (2 << 20, (1 << 20) + 0x1000));
+
+        // Lanes are contiguous and their lengths sum to the wave for any size at the striping minimum.
+        for lanes in 2..=4usize {
+            for wave in [
+                (lanes as u64) * SCRUB_STRIPE_MIN_PER_LANE,
+                (lanes as u64) * SCRUB_STRIPE_MIN_PER_LANE + 0x3000,
+                (lanes as u64) * SCRUB_LANE_CHUNK_BYTES,
+            ] {
+                let mut next = 0u64;
+                for lane in 0..lanes {
+                    let (off, len) = stripe_span(wave, lanes, lane);
+                    assert_eq!(off, next);
+                    assert!(len > 0);
+                    next += len;
+                }
+                assert_eq!(next, wave);
+            }
+        }
     }
 
     #[test]

@@ -2476,6 +2476,8 @@ impl Ga10xGpu {
         if self.gsp.is_null() || chid == 0 {
             return;
         }
+        // SAFETY: `self.gsp` is null-checked above and points to the live GSP state owned by `self`;
+        // `&mut self` gives exclusive access to it.
         unsafe {
             let gsp = &mut *self.gsp;
             if gsp.scrub_watch_chids == [0; 4] {
@@ -2496,6 +2498,8 @@ impl Ga10xGpu {
         if self.gsp.is_null() || chid == 0 {
             return;
         }
+        // SAFETY: `self.gsp` is null-checked above and points to the live GSP state owned by `self`;
+        // `&mut self` gives exclusive access to it.
         unsafe {
             let gsp = &mut *self.gsp;
             if let Some(idx) = gsp.scrub_watch_chids.iter().position(|&s| s == chid) {
@@ -2544,6 +2548,8 @@ impl Ga10xGpu {
     #[cfg(test)]
     pub(crate) fn record_scrub_rc_for_test(&mut self, chid: u32) {
         if !self.gsp.is_null() {
+            // SAFETY: `self.gsp` is null-checked above and points to the live GSP state owned by `self`;
+            // `&mut self` gives exclusive access to it.
             unsafe { (*self.gsp).record_scrub_rc(chid) };
         }
     }

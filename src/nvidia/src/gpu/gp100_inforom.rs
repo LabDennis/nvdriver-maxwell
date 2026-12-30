@@ -744,9 +744,11 @@ fn pbl_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
 /// Confirms that a JFFS area cleanly omits a `PBL` object:
 /// 1) every current block in `(base, size)` passes `prom.read_block` with zero I/O errors,
 /// 2) zero current blocks carry tag `b"PBL"`,
-/// 3) the `b"ROM"` directory object reassembles intact at size `0x40` (10 entries) or `0x70`
+/// 3) no two current `b"ROM"` blocks overlap in offset and length (and all stay within `0..112`),
+///    so sequence-based reassembly cannot shadow an earlier `ROM` copy that lists `PBL`,
+/// 4) the `b"ROM"` directory object reassembles intact at size `0x40` (10 entries) or `0x70`
 ///    (19 entries) with matching header tag and declared length, and
-/// 4) none of the directory entries lists `b"PBL"`.
+/// 5) none of the directory entries lists `b"PBL"`.
 #[inline(never)]
 fn jffs_area_confirmed_without_pbl<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
@@ -756,13 +758,28 @@ fn jffs_area_confirmed_without_pbl<F: FnMut(u64) -> Option<u32>>(
     if pbl_current_blocks_intact(prom, base, size) != PblBlocksAudit::Intact {
         return false;
     }
+    let mut rom_seen_bytes: u128 = 0;
     let mut block = base + BLOCK;
     while block < base + size {
         let Some(h) = prom.header(block) else {
             return false;
         };
-        if h.current() && same_bytes(&h.tag, b"PBL") {
-            return false;
+        if h.current() {
+            if same_bytes(&h.tag, b"PBL") {
+                return false;
+            }
+            if same_bytes(&h.tag, b"ROM") {
+                let len = usize::from(h.len);
+                let off = usize::from(h.offset);
+                if len == 0 || off.checked_add(len).is_none_or(|end| end > 112) {
+                    return false;
+                }
+                let mask = ((1u128 << len) - 1) << off;
+                if (rom_seen_bytes & mask) != 0 {
+                    return false;
+                }
+                rom_seen_bytes |= mask;
+            }
         }
         block += BLOCK;
     }
@@ -2013,6 +2030,24 @@ mod tests {
         assert_eq!(
             read_pbl_checked_presence(|addr| im_unlisted_pbl.dword(addr), &mut buf),
             BlockFsPblRead::Failed
+        );
+
+        // 7. Two intact overlapping current ROM blocks (first lists PBL, higher-seq second omits PBL) -> Failed.
+        let mut im_overlap = Image::new(0x3_a600);
+        im_overlap.block(0x02, b"ROM", 0, 0, &rom_pbl);
+        im_overlap.block(0x02, b"ROM", 0, 1, &rom64);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_overlap.dword(addr), &mut buf),
+            BlockFsPblRead::Failed
+        );
+
+        // 8. Two intact non-overlapping current ROM blocks forming a valid 64-byte ROM without PBL -> AbsentInArea.
+        let mut im_split = Image::new(0x3_a600);
+        im_split.block(0x02, b"ROM", 0, 0, &rom64[..0x20]);
+        im_split.block(0x02, b"ROM", 0x20, 0, &rom64[0x20..]);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_split.dword(addr), &mut buf),
+            BlockFsPblRead::AbsentInArea
         );
     }
 }

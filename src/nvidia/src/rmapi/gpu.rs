@@ -3728,6 +3728,7 @@ impl GpuFacts {
             // 0.83 V is GV100's VBIOS boot voltage. GP100, GP104, and GP108 have no voltage
             // reading on this path (Volt 3.x, BIT 'P' +0x0c == 0), so they start at 0 = unknown
             // and hwmon offers no `in0_input` (`with_volt_uv`) until a real reading arrives.
+            // stock divergence SD-5121: fail closed instead of publishing GV100's boot voltage.
             live_volt_uv: if matches!((arch, imp), (0x130, 0 | 4 | 8)) {
                 0
             } else {

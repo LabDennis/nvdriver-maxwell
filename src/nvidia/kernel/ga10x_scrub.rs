@@ -144,8 +144,9 @@ fn stripe_span(wave: u64, lanes: usize, lane: usize) -> (u64, u64) {
 }
 
 /// Chunks of the last successful [`submit_range`]. Consumed by the caller before the next
-/// submit. 768 entries is 144 GiB on 3 lanes (192 GiB single-lane). Heaps above that fail the
-/// submit before any push. The PMA spec does not mention this channel limit.
+/// submit. 768 entries is 192 GiB on one lane, or 288 GiB on 3 lanes and 384 GiB on 4 lanes when
+/// a range is striped. Heaps above that fail the submit before any push. The PMA spec does not
+/// mention this channel limit.
 const NOTED_MAX: usize = 768;
 /// Leave GPFIFO entries free: drain before a submit would pass this many in flight.
 /// A slot is reused only after a full lap, which is already complete when fewer
@@ -626,6 +627,24 @@ fn flush_dirty_doorbells(g: &mut Ga10xGpu, ring_dirty: &mut [bool; 4]) -> Result
             ring_lane_doorbell(g, userd_pa, put, token)?;
             ring_dirty[1 + k] = false;
         }
+    }
+    Ok(())
+}
+
+/// Ends a failed [`submit_range`]: clears the chunk log, retires the channel and returns `Err(e)`.
+fn fail_submit(g: &mut Ga10xGpu, e: i32) -> Result<(), i32> {
+    // SAFETY: All entry points in this module run under `nv_rs_rmapi_node_lock`, serializing
+    // access to `NOTED_LEN`.
+    unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+    let _ = retire(g);
+    Err(e)
+}
+
+/// Rings the pending doorbells once the GPFIFO holds `limit` or more pushes in flight, so
+/// staged waves are announced before the loop waits for room.
+fn flush_if_congested(g: &mut Ga10xGpu, ring_dirty: &mut [bool; 4], limit: u32) -> Result<(), i32> {
+    if ring_dirty.iter().any(|&d| d) && inflight(g).is_ok_and(|f| f >= limit) {
+        flush_dirty_doorbells(g, ring_dirty)?;
     }
     Ok(())
 }
@@ -1316,17 +1335,7 @@ fn encode_scrub_push_at(phys: u64, bytes: u64, sem_va: u64, seq: u32) -> Option<
 }
 
 fn encode_scrub_push(_g: &mut Ga10xGpu, phys: u64, bytes: u64, seq: u32) -> Option<(usize, u64)> {
-    // SAFETY: Caller holds exclusive `&mut Ga10xGpu` under the RM API lock, serializing `SCRUB_PB_WORDS`.
-    let words = unsafe { slot_scratch() };
-    ce::encode_phys_memset_zero_push_pipelined(
-        phys,
-        bytes.min(SCRUB_PUSH_BYTES),
-        SCRUB_SEM_VA,
-        seq,
-        true,
-        true,
-        words,
-    )
+    encode_scrub_push_at(phys, bytes, SCRUB_SEM_VA, seq)
 }
 
 #[inline]
@@ -1758,42 +1767,22 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
             let wave = rem.min(wave_bytes);
             let share = stripe_share(wave, lanes);
             if n >= NOTED_MAX {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(EINVAL);
+                return fail_submit(g, EINVAL);
             }
-            if ring_dirty.iter().any(|&d| d) && inflight(g).is_ok_and(|f| f >= limit) {
-                if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
-                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                    unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                    let _ = retire(g);
-                    return Err(e);
-                }
+            if let Err(e) = flush_if_congested(g, &mut ring_dirty, limit) {
+                return fail_submit(g, e);
             }
             if let Err(e) = drain_for(g, 1, limit) {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(e);
+                return fail_submit(g, e);
             }
             let Some((dwords0, cov0)) = encode_scrub_push_at(cur, share, SCRUB_SEM_VA, seq) else {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(EINVAL);
+                return fail_submit(g, EINVAL);
             };
             if dwords0 == 0 || cov0 != share {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(EINVAL);
+                return fail_submit(g, EINVAL);
             }
             if let Err(e) = stage_push_lane0(g, dwords0, seq) {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(e);
+                return fail_submit(g, e);
             }
             ring_dirty[0] = true;
             let extra_n = g.scrub.extra_count as usize;
@@ -1802,23 +1791,14 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
                 let Some((dw, cov)) =
                     encode_scrub_push_at(cur.wrapping_add(off), len, extra_sem_va(k), seq)
                 else {
-                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                    unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                    let _ = retire(g);
-                    return Err(EINVAL);
+                    return fail_submit(g, EINVAL);
                 };
                 if dw == 0 || cov != len {
-                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                    unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                    let _ = retire(g);
-                    return Err(EINVAL);
+                    return fail_submit(g, EINVAL);
                 }
                 let seed = !extra_seeded[k];
                 if let Err(e) = stage_push_extra(g, k, dw, seq, prev_global, seed) {
-                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                    unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                    let _ = retire(g);
-                    return Err(e);
+                    return fail_submit(g, e);
                 }
                 extra_seeded[k] = true;
                 ring_dirty[1 + k] = true;
@@ -1826,38 +1806,21 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
             wave
         } else {
             let Some((dwords, covered)) = encode_scrub_push(g, cur, rem, seq) else {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(EINVAL);
+                return fail_submit(g, EINVAL);
             };
             if dwords == 0 || covered == 0 || covered > rem || n >= NOTED_MAX {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(EINVAL);
+                return fail_submit(g, EINVAL);
             }
-            if ring_dirty.iter().any(|&d| d) && inflight(g).is_ok_and(|f| f >= limit) {
-                if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
-                    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                    unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                    let _ = retire(g);
-                    return Err(e);
-                }
+            if let Err(e) = flush_if_congested(g, &mut ring_dirty, limit) {
+                return fail_submit(g, e);
             }
             // A short chunk makes more pushes than `bytes / MAX_PUSH_BYTES`. Drain again so
             // the GPFIFO is not overrun. The PMA spec does not describe this ring.
             if let Err(e) = drain_for(g, 1, limit) {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(e);
+                return fail_submit(g, e);
             }
             if let Err(e) = stage_push_lane0(g, dwords, seq) {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(e);
+                return fail_submit(g, e);
             }
             ring_dirty[0] = true;
             covered
@@ -1866,10 +1829,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         // batch doorbells for all subsequent waves until the end of `submit_range`.
         if n == 0 {
             if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
-                // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-                let _ = retire(g);
-                return Err(e);
+                return fail_submit(g, e);
             }
         }
         // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc); `n < NOTED_MAX` was
@@ -1886,10 +1846,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         rem -= covered;
     }
     if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
-        // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-        unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-        let _ = retire(g);
-        return Err(e);
+        return fail_submit(g, e);
     }
     // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc); `n <= NOTED_MAX`.
     unsafe {

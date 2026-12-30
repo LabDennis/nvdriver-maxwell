@@ -354,9 +354,20 @@ fn release_resources(g: &mut Ga10xGpu) -> bool {
         g.objs.free_internal_chid(chid);
     }
     for idx in 0..MAX_EXTRA_LANES {
-        release_extra_lane_resources(g, idx);
+        if !g.scrub.extra[idx].chan_live {
+            release_extra_lane_resources(g, idx);
+        }
     }
     true
+}
+
+fn reset_extra_lane_cursor(lane: &mut ExtraLane) {
+    lane.live = false;
+    lane.chan_live = false;
+    lane.gp_put = 0;
+    lane.last_submit = 0;
+    lane.prev_done = 0;
+    lane.busy_floor = 0;
 }
 
 fn release_extra_lane_resources(g: &mut Ga10xGpu, idx: usize) {
@@ -560,7 +571,20 @@ fn stage_push_extra(
     if seed_floor {
         let prev_lane_submit = g.scrub.extra[idx].last_submit;
         if read_ring_sem(g, &g.scrub.extra[idx].ring, EXTRA_SEM_OFF) == Some(prev_lane_submit) {
-            g.scrub.extra[idx].prev_done = prev_lane_submit;
+            // If an idle lane stayed unused for a full 2^32 sequence cycle and now receives
+            // the same `seq` as its stale semaphore payload, reset the dword to a distinct
+            // sentinel before ringing the doorbell so `read_sem` cannot mistake stale completion
+            // for the newly staged push.
+            let prev_done = if prev_lane_submit == seq {
+                let sentinel = seq.wrapping_sub(1);
+                g.scrub.extra[idx]
+                    .ring
+                    .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &sentinel.to_le_bytes())?;
+                sentinel
+            } else {
+                prev_lane_submit
+            };
+            g.scrub.extra[idx].prev_done = prev_done;
             g.scrub.extra[idx].busy_floor = prev_global;
         }
     }
@@ -914,11 +938,20 @@ fn alloc_ce_channel_objects(
         fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
         // SAFETY: `nv_rs_os_tgid` reads the current task's thread-group ID.
         fw::wr32(p, l.process_id, unsafe { objs::nv_rs_os_tgid() }).map_err(e)?;
-        let st = g.rm_alloc(SCRUB_CLIENT, SCRUB_DEVICE, chan_h, chan_class, p)?;
-        if st != 0 {
-            return Err(EIO);
+        // Preserve `chan_live` whenever `rm_alloc_staged` published the request before a
+        // transport error so callers keep backing and channel IDs reserved until retirement.
+        match g.rm_alloc_staged(SCRUB_CLIENT, SCRUB_DEVICE, chan_h, chan_class, p) {
+            Ok(0) => {
+                *chan_live = true;
+            }
+            Ok(_) => return Err(EIO),
+            Err((e, published)) => {
+                if published {
+                    *chan_live = true;
+                }
+                return Err(e);
+            }
         }
-        *chan_live = true;
     }
     // Allocate CE class object (`NVC0B5_ALLOCATION_PARAMETERS`: version=1, engineType=engine).
     {
@@ -950,6 +983,7 @@ fn init_extra_lane(
     engine: u32,
     runlist: u8,
 ) -> Result<(), i32> {
+    reset_extra_lane_cursor(&mut g.scrub.extra[idx]);
     let chid = g.objs.alloc_internal_chid().ok_or(ENOSPC)?;
     g.scrub.extra[idx].chid = chid;
     g.scrub.extra[idx].engine = engine;
@@ -1162,8 +1196,27 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
                     0xa06f_0112,
                     &mut stop_p,
                 );
-                let _ = g.rm_free(SCRUB_CLIENT, SCRUB_DEVICE, SCRUB_CHAN_EXTRA_BASE + slot_k as u32);
-                g.scrub.extra[slot_k].chan_live = false;
+                let freed = g.rm_free(
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_CHAN_EXTRA_BASE + slot_k as u32,
+                );
+                if matches!(freed, Ok(0 | 0x23 | 0x33 | 0x57)) {
+                    g.scrub.extra[slot_k].chan_live = false;
+                } else {
+                    // Firmware may still reference this lane's backing and channel ID; keep
+                    // them reserved for `retire()` / `free_ring_after_gsp_stop()` and stop
+                    // creating further extra lanes so `slot_k` is never reused.
+                    ga10x_gsp::error(
+                        g.pci,
+                        b"CE scrubber extra lane free failed (idx, status, errno), retaining slot\0",
+                        slot_k as u64,
+                        u64::from(freed.unwrap_or(u32::MAX)),
+                        freed.err().unwrap_or(0) as u64,
+                        0,
+                    );
+                    break;
+                }
             }
             if !g.scrub.extra[slot_k].chan_live {
                 release_extra_lane_resources(g, slot_k);
@@ -2521,6 +2574,57 @@ pub(crate) mod tests {
 
             g.scrub.extra_count = 0;
             g.scrub.extra[0].live = false;
+            g.sys.free_dma_buf(&mut g.scrub.extra[0].ring);
+        });
+    }
+
+    #[test]
+    fn stage_push_extra_handles_wrapped_seq_matching_stale_payload_and_cursor_reset() {
+        with_test_ring(0x7777_00fd, |g| {
+            g.sys
+                .alloc_dma_buf(&mut g.scrub.extra[0].ring, EXTRA_RING_BYTES)
+                .unwrap();
+
+            // Simulate an extra lane left idle across a full 2^32 sequence wrap with stale sem == 42.
+            g.scrub.extra_count = 1;
+            g.scrub.extra[0].live = true;
+            g.scrub.extra[0].gp_put = 1023;
+            g.scrub.extra[0].last_submit = 42;
+            g.scrub.last_submit = 42;
+            g.scrub
+                .ring
+                .write(g.sys.dma_mut(), SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+
+            // Stage a wrapped wave with `seq = 42` (`prev_global = 41`): sentinel overwrites stale 42.
+            assert_eq!(stage_push_extra(g, 0, 1, 42, 41, true), Ok(0));
+            assert_eq!(read_ring_sem(g, &g.scrub.extra[0].ring, EXTRA_SEM_OFF), Some(41));
+            assert_eq!(read_sem(g), Some(41));
+
+            // Once GPU finishes the new push and writes 42, `read_sem` reports completion.
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(read_sem(g), Some(42));
+
+            // Recreating the extra lane resets `gp_put` and completion baselines.
+            g.scrub.extra[0].gp_put = 1023;
+            reset_extra_lane_cursor(&mut g.scrub.extra[0]);
+            assert_eq!(g.scrub.extra[0].gp_put, 0);
+            assert_eq!(g.scrub.extra[0].last_submit, 0);
+            assert_eq!(g.scrub.extra[0].prev_done, 0);
+            assert_eq!(g.scrub.extra[0].busy_floor, 0);
+            assert!(!g.scrub.extra[0].live);
+            assert!(!g.scrub.extra[0].chan_live);
+
+            g.scrub.extra_count = 0;
             g.sys.free_dma_buf(&mut g.scrub.extra[0].ring);
         });
     }

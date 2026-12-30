@@ -2705,7 +2705,6 @@ impl PascalFlushOwnerStore {
 /// # Safety
 /// `dst` and `src` must be valid, 8-byte aligned, non-overlapping pointers to `T`,
 /// and `size_of::<T>()` must be a multiple of 8.
-#[cfg(not(nv_rs_edu_guest))]
 #[inline(always)]
 unsafe fn copy_words_u64_volatile<T>(dst: *mut T, src: *const T) {
     const {
@@ -2721,7 +2720,6 @@ unsafe fn copy_words_u64_volatile<T>(dst: *mut T, src: *const T) {
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
 #[inline(always)]
 fn take_flush_state(target: &mut Option<PascalFlushOwnerState>) -> Option<PascalFlushOwnerState> {
     if target.is_none() {
@@ -2737,7 +2735,6 @@ fn take_flush_state(target: &mut Option<PascalFlushOwnerState>) -> Option<Pascal
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
 #[inline(always)]
 fn put_flush_state(target: &mut Option<PascalFlushOwnerState>, value: Option<PascalFlushOwnerState>) {
     let src = core::mem::ManuallyDrop::new(value);
@@ -7526,7 +7523,7 @@ mod pm_verify_tests {
         use nv_rs_core::gpu::legacy_hal::chip::ChipId;
 
         unsafe extern "C" {
-            fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+            safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
             fn fixture_mmio_fail_read(offset: u64);
             fn fixture_set_quiesce_error(error: i32);
             fn fixture_free_retained(pci: *mut c_void) -> u32;
@@ -7634,7 +7631,7 @@ mod pm_verify_tests {
             // Seed a second retained owner into the same slot to exercise RetainedConflict directly.
             let slot = 0usize;
             let flags = super::PascalFlushOwnerStore::lock();
-            let target = &mut unsafe { &mut *super::PASCAL_FLUSH_OWNERS.0.get() }[slot];
+            let target = &mut (&mut *super::PASCAL_FLUSH_OWNERS.0.get())[slot];
             let conflict_page = super::PascalFlushPage::allocate(slot, &mut guard2).unwrap();
             super::PascalFlushOwnerStore::retain_page_locked(target, conflict_page);
             super::PascalFlushOwnerStore::unlock(flags);

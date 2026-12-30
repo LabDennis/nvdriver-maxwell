@@ -68,7 +68,20 @@ void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}
 static bool fixture_dma_pending;
 void fixture_set_dma_pending(bool pending){fixture_dma_pending=pending;}
 void fixture_set_quiesce_error(int error){mock_quiesce_error=error;}
-unsigned fixture_free_retained(void *value){struct nv_rs_pci *p=value;return p ? nv_rs_free_retained(&p->dev) : 0;}
+unsigned fixture_free_retained(void *value)
+{
+    struct nv_rs_pci *p = value;
+    unsigned count;
+    if (!p)
+        return 0;
+    count = nv_rs_free_retained(&p->dev);
+    if (p->abandoned_dma) {
+        struct nv_rs_dma_context *abandoned = p->abandoned_dma;
+        p->abandoned_dma = NULL;
+        count += nv_rs_dma_context_reap_abandoned(abandoned);
+    }
+    return count;
+}
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci){assert(!pci->removed);}
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci)
 {

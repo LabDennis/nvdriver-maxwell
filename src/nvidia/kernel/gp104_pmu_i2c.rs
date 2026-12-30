@@ -4991,9 +4991,26 @@ mod tests {
                     0
                 );
                 let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                unsafe extern "C" {
+                    fn fixture_gp104_set_mmu_ctrl_script(vals: *const u32, len: u32, hold_last: bool);
+                    fn fixture_gp104_clear_mmu_ctrl_script();
+                    fn fixture_gp104_mmu_ctrl_reads_count() -> u32;
+                    fn fixture_gp104_mmu_ctrl_reads_before_trigger_count() -> u32;
+                }
                 {
                     let mut guard = lease.lock_register_io().unwrap();
+                    // 1. Sequence verifying queue wait ignores ACK bit (0x8000) before trigger and
+                    // ACK wait ignores queue bits (0x10000) after trigger.
+                    let seq = [
+                        0x0000_8000u32,
+                        0x0000_0000,
+                        0x0001_0000,
+                        0x0001_0000,
+                        0x0000_0000,
+                        0x0000_8000,
+                    ];
                     fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(seq.as_ptr(), seq.len() as u32, false);
                     assert_eq!(
                         invalidate_mmu_space(
                             &mut guard,
@@ -5005,6 +5022,66 @@ mod tests {
                     assert_eq!(fixture_gp104_unmaps_count(), 1);
                     assert_eq!(fixture_gp104_mmu_pdb_lo_value(), 0x6789_abc0);
                     assert_eq!(fixture_gp104_mmu_pdb_hi_value(), 0x1_2345);
+                    assert_eq!(fixture_gp104_mmu_ctrl_reads_before_trigger_count(), 3);
+                    assert_eq!(fixture_gp104_mmu_ctrl_reads_count(), 6);
+
+                    // 2. Queue-wait timeout: returns 0x65 without writing MMU_INVALIDATE.
+                    let queue_stuck = [0x0000_8000u32];
+                    fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(queue_stuck.as_ptr(), 1, true);
+                    assert_eq!(
+                        invalidate_mmu_space(
+                            &mut guard,
+                            0x1_fffe_a000,
+                            pmu_bar2::INVALIDATE_SPACE
+                        ),
+                        Err(NvStatus(0x65))
+                    );
+                    assert_eq!(fixture_gp104_unmaps_count(), 0);
+
+                    // 3. ACK-wait timeout: trigger was written once, ACK never arrived -> 0x65.
+                    let ack_stuck = [0x0001_0000u32];
+                    fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(ack_stuck.as_ptr(), 1, true);
+                    assert_eq!(
+                        invalidate_mmu_space(
+                            &mut guard,
+                            0x1_fffe_a000,
+                            pmu_bar2::INVALIDATE_SPACE
+                        ),
+                        Err(NvStatus(0x65))
+                    );
+                    assert_eq!(fixture_gp104_unmaps_count(), 1);
+
+                    // 4. Unreadable (0xffff_ffff) during queue wait -> 0xffff without trigger.
+                    let bad_q = [0xffff_ffffu32];
+                    fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(bad_q.as_ptr(), 1, true);
+                    assert_eq!(
+                        invalidate_mmu_space(
+                            &mut guard,
+                            0x1_fffe_a000,
+                            pmu_bar2::INVALIDATE_SPACE
+                        ),
+                        Err(NvStatus(0xffff))
+                    );
+                    assert_eq!(fixture_gp104_unmaps_count(), 0);
+
+                    // 5. Unreadable (0xffff_ffff) during ACK wait -> 0xffff after trigger.
+                    let bad_ack = [0x0001_0000u32, 0xffff_ffff];
+                    fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(bad_ack.as_ptr(), 2, true);
+                    assert_eq!(
+                        invalidate_mmu_space(
+                            &mut guard,
+                            0x1_fffe_a000,
+                            pmu_bar2::INVALIDATE_SPACE
+                        ),
+                        Err(NvStatus(0xffff))
+                    );
+                    assert_eq!(fixture_gp104_unmaps_count(), 1);
+
+                    fixture_gp104_clear_mmu_ctrl_script();
                 }
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);

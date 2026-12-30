@@ -571,20 +571,18 @@ fn stage_push_extra(
     if seed_floor {
         let prev_lane_submit = g.scrub.extra[idx].last_submit;
         if read_ring_sem(g, &g.scrub.extra[idx].ring, EXTRA_SEM_OFF) == Some(prev_lane_submit) {
-            // If an idle lane stayed unused for a full 2^32 sequence cycle and now receives
-            // the same `seq` as its stale semaphore payload, reset the dword to a distinct
-            // sentinel before ringing the doorbell so `read_sem` cannot mistake stale completion
-            // for the newly staged push.
-            let prev_done = if prev_lane_submit == seq {
-                let sentinel = seq.wrapping_sub(1);
-                g.scrub.extra[idx]
-                    .ring
-                    .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &sentinel.to_le_bytes())?;
-                sentinel
-            } else {
-                prev_lane_submit
-            };
-            g.scrub.extra[idx].prev_done = prev_done;
+            // The lane is idle with no GPU write in flight. After a 2^32 sequence wrap, its stale
+            // semaphore payload could match either wave 1 or a later wave in a multi-wave push
+            // (which runs with `seed_floor == false`). Reset it to `prev_global` so it cannot
+            // match any upcoming wave `seq` within `ring_limit`.
+            if prev_lane_submit != prev_global {
+                g.scrub.extra[idx].ring.write(
+                    g.sys.dma_mut(),
+                    EXTRA_SEM_OFF,
+                    &prev_global.to_le_bytes(),
+                )?;
+            }
+            g.scrub.extra[idx].prev_done = prev_global;
             g.scrub.extra[idx].busy_floor = prev_global;
         }
     }
@@ -646,12 +644,26 @@ fn submit_push_extra(
     if g.scrub_rc_pending() {
         return Err(EIO);
     }
-    let (prev_put, prev_submit) = (g.scrub.extra[idx].gp_put, g.scrub.extra[idx].last_submit);
+    let (prev_put, prev_submit, prev_done, prev_floor) = (
+        g.scrub.extra[idx].gp_put,
+        g.scrub.extra[idx].last_submit,
+        g.scrub.extra[idx].prev_done,
+        g.scrub.extra[idx].busy_floor,
+    );
     let next_put = stage_push_extra(g, idx, dwords, seq, prev_global, true)?;
     let (userd_pa, token) = (g.scrub.extra[idx].userd_pa, g.scrub.extra[idx].work_token);
     if let Err(e) = ring_lane_doorbell(g, userd_pa, next_put, token) {
         g.scrub.extra[idx].gp_put = prev_put;
         g.scrub.extra[idx].last_submit = prev_submit;
+        g.scrub.extra[idx].prev_done = prev_done;
+        g.scrub.extra[idx].busy_floor = prev_floor;
+        if prev_submit != prev_global {
+            let _ = g.scrub.extra[idx].ring.write(
+                g.sys.dma_mut(),
+                EXTRA_SEM_OFF,
+                &prev_submit.to_le_bytes(),
+            );
+        }
         return Err(e);
     }
     Ok(())
@@ -2607,6 +2619,44 @@ pub(crate) mod tests {
             assert_eq!(read_sem(g), Some(41));
 
             // Once GPU finishes the new push and writes 42, `read_sem` reports completion.
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(read_sem(g), Some(42));
+
+            // Two-wave wrapped-seq collision: idle extra lane retains stale 42 while global
+            // wrapped to 40, and waves stage 41 (`seed_floor=true`) and 42 (`seed_floor=false`).
+            g.scrub.extra[0].last_submit = 42;
+            g.scrub.last_submit = 40;
+            g.scrub
+                .ring
+                .write(g.sys.dma_mut(), SEM_OFF, &40u32.to_le_bytes())
+                .unwrap();
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(stage_push_extra(g, 0, 1, 41, 40, true), Ok(1));
+            assert_eq!(read_ring_sem(g, &g.scrub.extra[0].ring, EXTRA_SEM_OFF), Some(40));
+            assert_eq!(stage_push_extra(g, 0, 1, 42, 41, false), Ok(2));
+            assert_eq!(g.scrub.extra[0].last_submit, 42);
+            // Lane 0 finished 42 before extra lane wrote 41: lane must stay busy at floor 40.
+            g.scrub.last_submit = 42;
+            g.scrub
+                .ring
+                .write(g.sys.dma_mut(), SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(read_sem(g), Some(40));
+            // Extra lane finishes wave 1 (41), then wave 2 (42).
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &41u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(read_sem(g), Some(41));
             g.scrub
                 .extra[0]
                 .ring

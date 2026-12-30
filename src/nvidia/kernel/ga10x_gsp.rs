@@ -1243,9 +1243,9 @@ pub(crate) struct Ga10xGsp {
     /// may not grow past what the compiler copies without a `memcpy` call.
     pub(crate) reserved_gmc: nv_rs_core::gpu::fb_heap_gmc::ReservedRegions,
     /// Channel ids the CE scrubber lanes are watching (`0` = empty slot). An `EVENT_RC_TRIGGERED`
-    /// for any watched id sets `scrub_rc`. The scrubber consumes the flag; this struct only records it.
+    /// for slot `i` sets bit `i` in `scrub_rc_mask` (bit 7 = `0x80` reserved for tests).
     pub scrub_watch_chids: [u32; 4],
-    pub scrub_rc: bool,
+    pub scrub_rc_mask: u8,
     /// `ECC_NOTIFIER_WRITE_ACK`s due, one per request (`_kgspRpcEccPossibleErrFastPath`; 580.178.04:
     /// `_kgspRpcRCTriggered` on `ROBUST_CHANNEL_FAST_PATH_ERROR`); sent by [`Self::flush_async`] once the message
     /// being read is done. A request behind queued RCs waits with the last of them first ([`Self::owe_ecc_ack`]).
@@ -1303,8 +1303,13 @@ pub(crate) fn boost_clocks(pci: *mut c_void) -> Result<bool, i32> {
 }
 
 impl Ga10xGsp {
-    pub(crate) fn watches_scrub_chid(&self, chid: u32) -> bool {
-        chid != 0 && self.scrub_watch_chids.contains(&chid)
+    pub(crate) fn record_scrub_rc(&mut self, chid: u32) {
+        if chid == 0 {
+            return;
+        }
+        if let Some(idx) = self.scrub_watch_chids.iter().position(|&id| id == chid) {
+            self.scrub_rc_mask |= 1u8 << idx;
+        }
     }
     fn new_into(g: &mut Self, pci: *mut c_void) {
         g.pci = pci;
@@ -3206,8 +3211,8 @@ impl Ga10xGsp {
                     self.xid.fast_path_rc();
                     // the watched CE scrubber channels still learn of their fault (the scrubber's handoff, not stock's);
                     // a VF's ChIDs are its own (`gfid` != 0), never the scrubber's
-                    if rc.gfid == 0 && self.watches_scrub_chid(rc.chid) {
-                        self.scrub_rc = true;
+                    if rc.gfid == 0 {
+                        self.record_scrub_rc(rc.chid);
                     }
                     return Ok(());
                 }
@@ -3223,8 +3228,8 @@ impl Ga10xGsp {
                     self.xids_later();
                 }
                 // the scrubber's channels are PF channels: a VF record with the same ChID is another channel
-                if rc.gfid == 0 && self.watches_scrub_chid(report.chid) {
-                    self.scrub_rc = true;
+                if rc.gfid == 0 {
+                    self.record_scrub_rc(report.chid);
                 }
                 // the CPU-RM half of `_kgspRpcRCTriggered` needs the GPU's channels: queued for the event pass. Which
                 // handler applies follows the release's record (`rcChannelInfoType` from 615.71.09)

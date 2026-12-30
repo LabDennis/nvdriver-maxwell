@@ -1231,6 +1231,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
                 }
             }
             if !g.scrub.extra[slot_k].chan_live {
+                g.disarm_scrub_watch(g.scrub.extra[slot_k].chid);
                 release_extra_lane_resources(g, slot_k);
             }
             continue;
@@ -2676,6 +2677,33 @@ pub(crate) mod tests {
 
             g.scrub.extra_count = 0;
             g.sys.free_dma_buf(&mut g.scrub.extra[0].ring);
+        });
+    }
+
+    #[test]
+    fn disarm_scrub_watch_clears_only_retired_lane_watch_and_rc_attribution() {
+        with_test_ring(0x7777_00fe, |g| {
+            g.clear_scrub_watch();
+            g.clear_scrub_rc();
+            g.arm_scrub_watch(10);
+            g.arm_scrub_watch(20);
+            // Case 1: RC only on retired extra lane 20 -> disarming clears watch and latched RC.
+            g.record_scrub_rc_for_test(20);
+            assert!(g.scrub_rc_pending());
+            g.disarm_scrub_watch(20);
+            assert!(!g.scrub_rc_pending());
+            // Reused chid 20 must no longer trigger scrubber retirement.
+            g.record_scrub_rc_for_test(20);
+            assert!(!g.scrub_rc_pending());
+
+            // Case 2: RC on both lane 0 (10) and extra lane 20 -> disarming 20 preserves lane 0's bit.
+            g.arm_scrub_watch(20);
+            g.record_scrub_rc_for_test(10);
+            g.record_scrub_rc_for_test(20);
+            g.disarm_scrub_watch(20);
+            assert!(g.scrub_rc_pending());
+            g.disarm_scrub_watch(10);
+            assert!(!g.scrub_rc_pending());
         });
     }
 

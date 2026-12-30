@@ -2470,20 +2470,37 @@ impl Ga10xGpu {
         }
     }
 
-    /// Records `chid` as a watched CE scrubber channel. A later RC event for it sets `scrub_rc`.
+    /// Records `chid` as a watched CE scrubber channel. A later RC event for it sets that slot's
+    /// bit in `scrub_rc_mask`.
     pub(crate) fn arm_scrub_watch(&mut self, chid: u32) {
         if self.gsp.is_null() || chid == 0 {
             return;
         }
         unsafe {
             let gsp = &mut *self.gsp;
-            if gsp.scrub_watch_chids[0] == 0 {
-                gsp.scrub_rc = false;
+            if gsp.scrub_watch_chids == [0; 4] {
+                gsp.scrub_rc_mask = 0;
             }
             if !gsp.scrub_watch_chids.contains(&chid)
-                && let Some(slot) = gsp.scrub_watch_chids.iter_mut().find(|s| **s == 0)
+                && let Some(idx) = gsp.scrub_watch_chids.iter().position(|&s| s == 0)
             {
-                *slot = chid;
+                gsp.scrub_watch_chids[idx] = chid;
+                gsp.scrub_rc_mask &= !(1u8 << idx);
+            }
+        }
+    }
+
+    /// Removes `chid` from the watched CE scrubber slots and clears only that slot's latched RC
+    /// attribution bit, leaving other live lanes' watches and fault bits intact.
+    pub(crate) fn disarm_scrub_watch(&mut self, chid: u32) {
+        if self.gsp.is_null() || chid == 0 {
+            return;
+        }
+        unsafe {
+            let gsp = &mut *self.gsp;
+            if let Some(idx) = gsp.scrub_watch_chids.iter().position(|&s| s == chid) {
+                gsp.scrub_watch_chids[idx] = 0;
+                gsp.scrub_rc_mask &= !(1u8 << idx);
             }
         }
     }
@@ -2508,19 +2525,26 @@ impl Ga10xGpu {
     }
 
     pub(crate) fn scrub_rc_pending(&self) -> bool {
-        !self.gsp.is_null() && unsafe { (*self.gsp).scrub_rc }
+        !self.gsp.is_null() && unsafe { (*self.gsp).scrub_rc_mask != 0 }
     }
 
     pub(crate) fn clear_scrub_rc(&mut self) {
         if !self.gsp.is_null() {
-            unsafe { (*self.gsp).scrub_rc = false };
+            unsafe { (*self.gsp).scrub_rc_mask = 0 };
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_scrub_rc_for_test(&mut self) {
         if !self.gsp.is_null() {
-            unsafe { (*self.gsp).scrub_rc = true };
+            unsafe { (*self.gsp).scrub_rc_mask |= 0x80 };
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_scrub_rc_for_test(&mut self, chid: u32) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).record_scrub_rc(chid) };
         }
     }
 

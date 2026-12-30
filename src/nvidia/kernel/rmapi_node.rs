@@ -1059,6 +1059,18 @@ pub(crate) fn publish_hwmon_sample(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn publish_pascal_hwmon_thermal_limits(gpu_id: u32, max_mc: i32, crit_mc: i32) {
+    use nv_rs_core::gpu::hwmon_telemetry::{
+        HwmonSample, THERMAL_EVENT_SHUTDOWN, THERMAL_EVENT_SLOWDOWN,
+    };
+    let mut sample = HwmonSample::default();
+    sample.set_thermal_limit_mc(THERMAL_EVENT_SLOWDOWN, max_mc);
+    sample.set_thermal_limit_mc(THERMAL_EVENT_SHUTDOWN, crit_mc);
+    publish_hwmon_sample(gpu_id, &sample);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn invalidate_voltage_for_hwmon(gpu_id: u32) {
     #[cfg(not(test))]
     // SAFETY: The adapter validates the GPU slot and serializes with readers.
@@ -9688,6 +9700,22 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
     }
 }
 
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn pascal_hwmon_thermal_limits_publish_only_limit_bits() {
+    use nv_rs_core::gpu::hwmon_telemetry::{VALID_TEMP_CRIT, VALID_TEMP_MAX};
+
+    TEST_HWMON_SAMPLE.with(|last| *last.borrow_mut() = None);
+    publish_pascal_hwmon_thermal_limits(42, 93_000, 96_000);
+    TEST_HWMON_SAMPLE.with(|last| {
+        let sample = last.borrow().clone().expect("sample published");
+        assert_eq!(sample.valid_mask, VALID_TEMP_MAX | VALID_TEMP_CRIT);
+        assert_eq!(sample.temp_max_mc, 93_000);
+        assert_eq!(sample.temp_crit_mc, 96_000);
+    });
+}
+
 /// The on-demand poll serves a GP100 (Tesla P100) through the same indexed PTHERM
 /// sensor (`0x20460`) and NAFLL GPC register (`0x13_2a58`, 405 MHz / 32 step).
 #[cfg(test)]
@@ -11248,6 +11276,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut decoded_pwr_topology = None;
         let mut decoded_gm107_clocks = None;
         let mut decoded_fan_tests = None;
+        let mut pascal_thermal_limits: Option<(i32, i32)> = None;
         let mut legacy_arch = if profile.id.is_pascal() {
             0x130u32
         } else {
@@ -11336,6 +11365,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             } else {
                 None
             };
+            if let Some(regs) = facts.thermal_event_regs.as_ref() {
+                let [arch, impl_, _] = facts.arch();
+                let pre_gp106 = matches!((arch, impl_), (0x130, 0 | 2 | 4));
+                pascal_thermal_limits = regs.pascal_hwmon_limits(pre_gp106);
+            }
             facts.maxwell_thermal_limits =
                 nv_rs_core::rmapi::maxwell_therm::MaxwellThermalLimits::read(
                     facts.arch()[0],
@@ -11403,6 +11437,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             });
         }
         publish_bios_version(node_ptr, gpu_id, bios);
+        if let Some((max_mc, crit_mc)) = pascal_thermal_limits {
+            publish_pascal_hwmon_thermal_limits(gpu_id, max_mc, crit_mc);
+        }
         publish_vbios_thermal_device(
             node_ptr,
             gpu_id,

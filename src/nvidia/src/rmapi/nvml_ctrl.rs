@@ -9638,7 +9638,10 @@ fn prom_no_customer_boost_gp10x(rd32: &mut impl FnMut(u64) -> u32) -> Option<boo
     let entry = vptr
         .saturating_add(vhsz)
         .saturating_add(u32::from(cuda_idx).saturating_mul(vstride));
-    if entry >= PROM_BYTES {
+    if entry
+        .checked_add(vstride)
+        .is_none_or(|end| end > PROM_BYTES)
+    {
         return None;
     }
     Some(!(1..=0x0f).contains(&prom_u8(rd32, entry)))
@@ -15709,6 +15712,17 @@ mod tests {
         assert_eq!(eval(GP108, &image(11, 0x01, 0x0f, 2)), Some(true));
         // GP104 Quadro P4000 shape: byte 11 == 1 pointing at P0 row -> customer boost present.
         assert_eq!(eval(GP104, &image(18, 1, 0x0f, 2)), Some(false));
+        // Version 0x21 header with valid P-state boundaries (0x01 and 0x0f) -> present;
+        // out-of-range P-state bytes (0x00 and 0x10) -> absent.
+        let mut v21 = image(18, 1, 0x01, 2);
+        v21[0x440] = 0x21;
+        assert_eq!(eval(GP104, &v21), Some(false));
+        v21[0x440 + 18 + 9] = 0x0f;
+        assert_eq!(eval(GP104, &v21), Some(false));
+        v21[0x440 + 18 + 9] = 0x00;
+        assert_eq!(eval(GP104, &v21), Some(true));
+        v21[0x440 + 18 + 9] = 0x10;
+        assert_eq!(eval(GP104, &v21), Some(true));
         // byte 11 == 1 pointing at inactive (0xff) row -> no customer boost.
         assert_eq!(eval(GP104, &image(18, 1, 0xff, 2)), Some(true));
         // Out-of-range row index -> no customer boost.
@@ -15721,6 +15735,14 @@ mod tests {
         big[..trunc.len()].copy_from_slice(&trunc);
         big[at..at + 12].copy_from_slice(&[0x20, 18, 1, 2, 4, 2, 0, 1, 0, 0xff, 0xff, 1]);
         assert_eq!(eval(GP104, &big), None);
+        // Truncated row near PROM_BYTES - 1 whose first byte is 0x0f must still fail closed (None).
+        let mut partial = std::vec![0u8; PROM_BYTES as usize];
+        partial[..trunc.len()].copy_from_slice(&trunc);
+        let pat = PROM_BYTES as usize - 19; // header ends at PROM_BYTES - 1, row 0 starts at PROM_BYTES - 1
+        partial[0x338..0x33c].copy_from_slice(&(pat as u32).to_le_bytes());
+        partial[pat..pat + 12].copy_from_slice(&[0x20, 18, 1, 1, 4, 2, 0, 1, 0, 0xff, 0xff, 0]);
+        partial[PROM_BYTES as usize - 1] = 0x0f;
+        assert_eq!(eval(GP104, &partial), None);
         // GP100 and read failure stay None.
         assert_eq!(eval([0x130, 0], &image(18, 1, 0x0f, 2)), None);
         assert_eq!(read_prom_no_customer_boost(GP104, |_| None), None);

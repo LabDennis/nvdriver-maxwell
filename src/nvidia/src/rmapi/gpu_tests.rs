@@ -41895,7 +41895,7 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
         base_gpc_khz: 1_202_000,
         boost_gpc_khz: 1_480_000,
         cuda_max_gpc_khz: 1_708_500,
-        p0_gpc_max_khz: 1_708_500,
+        p0_gpc_max_khz: 1_759_000,
         p0_mclk_khz: 3_802_000,
     });
     p4000.facts().vbios_no_customer_boost = false;

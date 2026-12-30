@@ -9656,8 +9656,9 @@ pub enum ScrubWait {
     Inside,
     /// Not at all: it fails and leaves `Owed`. The caller waits, then sends the request again.
     Outside,
-    /// The scrub that such a request needs.
-    Owed { gpu: u32, seq: u32 },
+    /// The scrub that such a request needs: `seq` is the wait target (the drain frontier when promoted), and
+    /// `earliest` is the earliest-fit scrub, which the wait falls back to when `seq` times out.
+    Owed { gpu: u32, seq: u32, earliest: u32 },
 }
 
 /// How a control sent to GSP-RM waits for its reply.
@@ -14923,7 +14924,11 @@ pub(super) fn grant_video<A: RmAlloc>(
                 }
             },
             Some(seq) if *scrub_wait == ScrubWait::Outside => {
-                *scrub_wait = ScrubWait::Owed { gpu: gpu_id, seq };
+                *scrub_wait = ScrubWait::Owed {
+                    gpu: gpu_id,
+                    seq,
+                    earliest: seq,
+                };
                 None
             }
             Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
@@ -14931,10 +14936,14 @@ pub(super) fn grant_video<A: RmAlloc>(
     ) {
         Ok(grant) => Ok(grant),
         Err(st) => {
-            if let ScrubWait::Owed { gpu, seq } = *scrub_wait
+            if let ScrubWait::Owed { gpu, seq, earliest } = *scrub_wait
                 && let Some(frontier) = memory.large_alloc_drain_frontier(gpu, block, region, seq)
             {
-                *scrub_wait = ScrubWait::Owed { gpu, seq: frontier };
+                *scrub_wait = ScrubWait::Owed {
+                    gpu,
+                    seq: frontier,
+                    earliest,
+                };
             }
             let _ = channel::settle_scrub_fault(memory, engine, gpu_id);
             Err(st)

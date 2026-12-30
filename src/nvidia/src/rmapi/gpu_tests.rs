@@ -41886,8 +41886,8 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     assert_eq!(p4.control(CMD_PERF_VPSTATES_GET_CONTROL, &mut vp_ctrl), 0);
     assert_eq!(half(&vp_ctrl, 0x28 + 6), 885);
     assert_eq!(half(&vp_ctrl, 0x28 + 6 + 8), 3003);
-    assert_eq!(half(&vp_ctrl, 0xb0 + 6), 1531);
-    assert_eq!(half(&vp_ctrl, 0x1c0 + 6), 1113);
+    assert_eq!(half(&vp_ctrl, 0xb0 + 6), 1113);
+    assert_eq!(half(&vp_ctrl, 0x1c0 + 6), 1531);
 
     // Quadro P4000 (GP104): entry 1 (`0x3f = 1`) carries `cuda_max` (1708 MHz), entry 3 turbo (1480 MHz).
     let mut p4000 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb1_10de);

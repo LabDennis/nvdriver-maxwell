@@ -1010,6 +1010,59 @@ pub fn acpi_factory_oc_or(
     }))
 }
 
+/// The Virtual P-state Table 2.0/2.1 header fields (`_nv013055rm` / `_nv013054rm`) that the readers of
+/// the CUDA row share. `None` from [`VpstateV20Header::read`] when the header fails their common bounds.
+struct VpstateV20Header {
+    vver: u8,
+    vhsz: u32,
+    vbsz: u32,
+    vbcnt: u32,
+    vcsz: u32,
+    vccnt: u32,
+    vstride: u32,
+}
+
+impl VpstateV20Header {
+    /// Reads the header at `vptr`. Byte 11 (`cuda_idx`) is only in a header of 12 bytes or more, so
+    /// callers check `vhsz` before reading it.
+    fn read(rd32: &mut impl FnMut(u64) -> u32, vptr: u32) -> Option<Self> {
+        if vptr + 11 > PROM_BYTES {
+            return None;
+        }
+        let vver = prom_u8(rd32, vptr);
+        let vhsz = u32::from(prom_u8(rd32, vptr + 1));
+        let vbsz = u32::from(prom_u8(rd32, vptr + 2));
+        let vbcnt = u32::from(prom_u8(rd32, vptr + 3));
+        let vcsz = u32::from(prom_u8(rd32, vptr + 4));
+        let vccnt = u32::from(prom_u8(rd32, vptr + 5));
+        if !matches!(vver, 0x20 | 0x21)
+            || vhsz < 11
+            || vptr.saturating_add(vhsz) > PROM_BYTES
+            || vbsz < 1
+            || vcsz < 4
+            || vbcnt > 32
+            || vccnt > 32
+        {
+            return None;
+        }
+        Some(Self {
+            vver,
+            vhsz,
+            vbsz,
+            vbcnt,
+            vcsz,
+            vccnt,
+            vstride: vbsz.saturating_add(vcsz.saturating_mul(vccnt)),
+        })
+    }
+
+    /// The address of row `idx` of the table at `vptr`.
+    fn row(&self, vptr: u32, idx: u8) -> u32 {
+        vptr.saturating_add(self.vhsz)
+            .saturating_add(u32::from(idx).saturating_mul(self.vstride))
+    }
+}
+
 /// Checks whether Virtual P-state 2.0 defines a distinct valid `CUDA_MAX` entry (`cuda_idx !=
 /// turbo_idx`), so overlaying `TURBO_BOOST` does not clobber an independent `CUDA_MAX` rating.
 #[inline(never)]
@@ -1024,45 +1077,25 @@ fn vpstate_v20_has_distinct_cuda_max(
     let Some(vptr) = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta) else {
         return false;
     };
-    if vptr + 12 > PROM_BYTES {
+    let Some(header) = VpstateV20Header::read(rd32, vptr) else {
         return false;
-    }
-    let vver = prom_u8(rd32, vptr);
-    if !matches!(vver, 0x20 | 0x21) {
-        return false;
-    }
-    let vhsz = u32::from(prom_u8(rd32, vptr + 1));
-    let vbsz = u32::from(prom_u8(rd32, vptr + 2));
-    let vbcnt = u32::from(prom_u8(rd32, vptr + 3));
-    let vcsz = u32::from(prom_u8(rd32, vptr + 4));
-    let vccnt = u32::from(prom_u8(rd32, vptr + 5));
-    if vhsz < 12
-        || vptr.saturating_add(vhsz) > PROM_BYTES
-        || vbsz < 1
-        || vcsz < 4
-        || vbcnt > 32
-        || vccnt > 32
-        || gpc_idx >= vccnt
-    {
+    };
+    if header.vhsz < 12 || gpc_idx >= header.vccnt {
         return false;
     }
     let turbo_idx = prom_u8(rd32, vptr + 7);
     let cuda_idx = prom_u8(rd32, vptr + 11);
-    let cuda_u32 = u32::from(cuda_idx);
-    if cuda_idx == turbo_idx || cuda_u32 >= vbcnt {
+    if cuda_idx == turbo_idx || u32::from(cuda_idx) >= header.vbcnt {
         return false;
     }
-    let vstride = vbsz.saturating_add(vcsz.saturating_mul(vccnt));
-    let entry = vptr
-        .saturating_add(vhsz)
-        .saturating_add(cuda_u32.saturating_mul(vstride));
+    let entry = header.row(vptr, cuda_idx);
     let co = entry
-        .saturating_add(vbsz)
-        .saturating_add(gpc_idx.saturating_mul(vcsz));
+        .saturating_add(header.vbsz)
+        .saturating_add(gpc_idx.saturating_mul(header.vcsz));
     if co.saturating_add(4) > PROM_BYTES {
         return false;
     }
-    if vver == 0x20 && gpc_div2 && !(1..=0x0f).contains(&prom_u8(rd32, entry)) {
+    if header.vver == 0x20 && gpc_div2 && !(1..=0x0f).contains(&prom_u8(rd32, entry)) {
         return false;
     }
     (prom_u32(rd32, co) & 0x3fff) != 0
@@ -7544,8 +7577,8 @@ fn write_vpstate_clocks(
     customer_boost_in_entry_one: bool,
 ) {
     let (base_mhz, boost_mhz, max_mhz, mclk_mhz) = resolve_vpstate_mhz(Some(clocks));
-    // GV100 and Pascal VPState 2.0 list the customer maximum in entry 1 (`0x3f = 1`)
-    // and the turbo clock in entry 3 (`0x3e = 3`).
+    // GV100 lists the customer maximum in entry 1 (`0x3f = 1`) and the turbo clock in entry 3
+    // (`0x3e = 3`). Pascal VPState 2.0 does the same in the info table only.
     let (entry_one, entry_three) = if customer_boost_in_entry_one {
         (khz_to_mhz_u16(clocks.cuda_max_gpc_khz, max_mhz), boost_mhz)
     } else {
@@ -9608,38 +9641,17 @@ fn prom_no_customer_boost_gp10x(rd32: &mut impl FnMut(u64) -> u32) -> Option<boo
         tables.image0_end,
         tables.expansion_delta,
     )?;
-    if vptr + 11 > PROM_BYTES {
-        return None;
-    }
-    let vver = prom_u8(rd32, vptr);
-    let vhsz = u32::from(prom_u8(rd32, vptr + 1));
-    let vbsz = u32::from(prom_u8(rd32, vptr + 2));
-    let vbcnt = u32::from(prom_u8(rd32, vptr + 3));
-    let vcsz = u32::from(prom_u8(rd32, vptr + 4));
-    let vccnt = u32::from(prom_u8(rd32, vptr + 5));
-    if !matches!(vver, 0x20 | 0x21)
-        || vhsz < 11
-        || vptr.saturating_add(vhsz) > PROM_BYTES
-        || vbsz < 1
-        || vcsz < 4
-        || vbcnt > 32
-        || vccnt > 32
-    {
-        return None;
-    }
-    if vhsz < 12 {
+    let header = VpstateV20Header::read(rd32, vptr)?;
+    if header.vhsz < 12 {
         return Some(true);
     }
     let cuda_idx = prom_u8(rd32, vptr + 11);
-    if u32::from(cuda_idx) >= vbcnt {
+    if u32::from(cuda_idx) >= header.vbcnt {
         return Some(true);
     }
-    let vstride = vbsz.saturating_add(vcsz.saturating_mul(vccnt));
-    let entry = vptr
-        .saturating_add(vhsz)
-        .saturating_add(u32::from(cuda_idx).saturating_mul(vstride));
+    let entry = header.row(vptr, cuda_idx);
     if entry
-        .checked_add(vstride)
+        .checked_add(header.vstride)
         .is_none_or(|end| end > PROM_BYTES)
     {
         return None;
@@ -9799,19 +9811,6 @@ fn prom_has_vpstates(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
         }
     }
     Some(false)
-}
-
-/// `0x2080a0a4` without a virtual P-state for "Max Customer Boost": byte 0x3f, its entry number, is
-/// `0xff`. NVML then shows N/A.
-pub fn perf_vpstates_info_no_customer_boost(
-    clocks: Option<VbiosP0Clocks>,
-    params: &mut [u8],
-) -> NvStatus {
-    let st = perf_vpstates_info_with_clocks(clocks, params);
-    if st == status::OK {
-        params[0x3f] = 0xff;
-    }
-    st
 }
 
 /// Fallible BAR0 clock wrappers rejecting PCI errors and PRI markers (`0xbad0_0000..=0xbadf_ffff`)

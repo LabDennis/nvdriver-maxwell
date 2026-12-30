@@ -2470,21 +2470,28 @@ impl Ga10xGpu {
         }
     }
 
-    /// Records `chid` as the CE scrubber channel. A later RC event for it sets `scrub_rc`.
+    /// Records `chid` as a watched CE scrubber channel. A later RC event for it sets `scrub_rc`.
     pub(crate) fn arm_scrub_watch(&mut self, chid: u32) {
         if self.gsp.is_null() || chid == 0 {
             return;
         }
         unsafe {
             let gsp = &mut *self.gsp;
-            gsp.scrub_watch_chid = chid;
-            gsp.scrub_rc = false;
+            if gsp.scrub_watch_chids[0] == 0 {
+                gsp.scrub_rc = false;
+            }
+            if !gsp.scrub_watch_chids.contains(&chid)
+                && let Some(slot) = gsp.scrub_watch_chids.iter_mut().find(|s| **s == 0)
+            {
+                *slot = chid;
+            }
         }
     }
 
     pub(crate) fn clear_scrub_watch(&mut self) {
         if !self.gsp.is_null() {
-            unsafe { (*self.gsp).scrub_watch_chid = 0 };
+            // SAFETY: `self.gsp` is null-checked above and points to the live GSP state owned by `self`.
+            unsafe { (*self.gsp).scrub_watch_chids = [0; 4] };
         }
     }
 
@@ -5307,10 +5314,21 @@ impl Ga10xGpu {
 
     /// The pages in the kernel side's area that a copy engine changes when its channel leaves the engine: the instance
     /// blocks and USERD of the kernel side's own channels, 0 for none.
-    pub(crate) fn sleep_channel_pages(&self) -> [u64; 4] {
-        let (inst, userd) = self.scrub.sleep_pages();
+    pub(crate) fn sleep_channel_pages(&self) -> [u64; 10] {
+        let sp = self.scrub.sleep_pages();
         let ch = &self.uvm_kchan.ch;
-        [inst, userd, ch.inst, if ch.userd_sysmem { 0 } else { ch.userd & !0xfff }]
+        [
+            sp[0],
+            sp[1],
+            sp[2],
+            sp[3],
+            sp[4],
+            sp[5],
+            sp[6],
+            sp[7],
+            ch.inst,
+            if ch.userd_sysmem { 0 } else { ch.userd & !0xfff },
+        ]
     }
 
     /// GSP-RM saves itself and boots from the save area, before the kernel side has any object in it.

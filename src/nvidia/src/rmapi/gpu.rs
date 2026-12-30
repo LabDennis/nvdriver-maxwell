@@ -14931,6 +14931,11 @@ pub(super) fn grant_video<A: RmAlloc>(
     ) {
         Ok(grant) => Ok(grant),
         Err(st) => {
+            if let ScrubWait::Owed { gpu, seq } = *scrub_wait {
+                if let Some(frontier) = memory.large_alloc_drain_frontier(gpu, block, region, seq) {
+                    *scrub_wait = ScrubWait::Owed { gpu, seq: frontier };
+                }
+            }
             let _ = channel::settle_scrub_fault(memory, engine, gpu_id);
             Err(st)
         }

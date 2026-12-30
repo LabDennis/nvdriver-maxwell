@@ -6178,6 +6178,10 @@ unsafe fn finish_node_after_engine_retirement(
         unsafe { nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id) };
     }
     let facts = node.gpus.facts_mut(gpu_id);
+    #[cfg_attr(any(test, nv_rs_edu_guest), expect(unused_mut, unused_assignments))]
+    let mut clear_maxwell_sci_hwmon = false;
+    #[cfg_attr(any(test, nv_rs_edu_guest), expect(unused_mut, unused_assignments))]
+    let mut clear_maxwell_temp_limits = false;
     if let Some(facts) = facts {
         facts.gv100_gr_static_info_loaded = false;
         facts.pending_runtime_node_finalize = false;
@@ -6185,9 +6189,21 @@ unsafe fn finish_node_after_engine_retirement(
         facts.gp104_topology = None;
         facts.gr_pes = None;
         facts.maxwell_thermal_limits = None;
+        clear_maxwell_sci_hwmon = core::mem::replace(&mut facts.maxwell_sci_hwmon_owned, false);
+        clear_maxwell_temp_limits =
+            core::mem::replace(&mut facts.maxwell_hwmon_temp_limits_owned, false);
         clear_live_fan_slot(Some(facts), gpu_id);
     } else {
         clear_live_fan_slot(None, gpu_id);
+    }
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    {
+        if clear_maxwell_sci_hwmon {
+            unsafe { nv_rs_hwmon_update_fan(gpu_id, 0, 0, 0) };
+        }
+        if clear_maxwell_temp_limits {
+            unsafe { nv_rs_hwmon_invalidate_temp_limits(gpu_id) };
+        }
     }
 }
 
@@ -11241,16 +11257,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
                 }
             }
-            #[cfg_attr(any(test, nv_rs_edu_guest), expect(unused_mut, unused_assignments))]
-            let mut clear_maxwell_sci_hwmon = false;
-            #[cfg_attr(any(test, nv_rs_edu_guest), expect(unused_mut, unused_assignments))]
-            let mut clear_maxwell_temp_limits = false;
-            if let Some(facts) = node_ptr.as_mut().and_then(|node| node.gpus.facts_mut(gpu_id)) {
-                clear_maxwell_sci_hwmon =
-                    core::mem::replace(&mut facts.maxwell_sci_hwmon_owned, false);
-                clear_maxwell_temp_limits =
-                    core::mem::replace(&mut facts.maxwell_hwmon_temp_limits_owned, false);
-            }
             let translations_valid = !had_gsp_session
                 && !(&*ptr::addr_of!(LIVE_ENGINES)).bar1_translations_torndown(gpu_id);
             let clear_deferred = retired
@@ -11264,15 +11270,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             publish_retirement_pending_locked(&*ptr::addr_of!(LIVE_ENGINES));
             nv_rs_rmapi_node_unlock();
-            #[cfg(all(not(test), not(nv_rs_edu_guest)))]
-            {
-                if clear_maxwell_sci_hwmon {
-                    nv_rs_hwmon_update_fan(gpu_id, 0, 0, 0);
-                }
-                if clear_maxwell_temp_limits {
-                    nv_rs_hwmon_invalidate_temp_limits(gpu_id);
-                }
-            }
             if !retired && translations_valid {
                 nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id, restore_seq);
             } else if retired {

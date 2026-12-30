@@ -5805,6 +5805,10 @@ unsafe fn apply_live_inforom_retired_pages(
     // - a live JFFS block-FS area passed a full block-checksum audit, holds zero current `PBL`
     //   blocks, and has an intact `ROM` directory omitting `PBL` (e.g. Quadro P4000 `10de:1bb1`),
     // and in both cases `NV_PMC_BOOT_0` still matches probe identity after the raw scans.
+    // The `!scratch.info.valid` and `gp100_inforom.is_none()` guards apply only to the
+    // no-partition branch. The JFFS branch does not apply them, because the audit above already
+    // reads the same area and this branch must accept the populated `gp100_inforom` from that read
+    // (stock divergence SD-5111).
     let no_inforom_partition = vbios_inforom_absent
         && flat_prom_no_rom_dir
         && block_fs_clean_absent

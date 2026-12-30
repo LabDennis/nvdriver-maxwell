@@ -2480,7 +2480,7 @@ impl Ga10xGpu {
         // `&mut self` gives exclusive access to it.
         unsafe {
             let gsp = &mut *self.gsp;
-            if gsp.scrub_watch_chids == [0; 4] {
+            if gsp.scrub_watch_chids.iter().all(|&s| s == 0) {
                 gsp.scrub_rc_mask = 0;
             }
             if !gsp.scrub_watch_chids.contains(&chid)

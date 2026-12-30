@@ -156,7 +156,8 @@ const GPFIFO_ROOM: u32 = GPFIFO_ENTRIES - 32;
 const _: () = assert!(PB_OFF % 0x1000 == 0 && RING_BYTES % 0x1000 == 0);
 const _: () = assert!(EXTRA_PB_OFF % 0x1000 == 0 && EXTRA_RING_BYTES % 0x1000 == 0);
 const _: () = assert!(EXTRA_RING_BYTES <= EXTRA_VA_STRIDE);
-const _: () = assert!(EXTRA_GPFIFO_ENTRIES.is_power_of_two() && NOTED_MAX < EXTRA_GPFIFO_ROOM as usize);
+const _: () = assert!(EXTRA_GPFIFO_ENTRIES.is_power_of_two());
+const _: () = assert!(NOTED_MAX < EXTRA_GPFIFO_ROOM as usize);
 const _: () = assert!(GPFIFO_ENTRIES.is_power_of_two() && NOTED_MAX < GPFIFO_ROOM as usize);
 const _: () = assert!(ce::LONGEST_COPY_PUSH_DWORDS <= PB_SLOT_DWORDS);
 const _: () = assert!(LONG_PUSH_OFF + (MAX_PUSH_DWORDS as u64) * 4 <= RING_BYTES);
@@ -887,11 +888,10 @@ fn select_async_ce_lanes(
     while count < 4 {
         let mut best_i: Option<usize> = None;
         let mut best_pces = 0u32;
-        for i in 0..n {
+        for (i, &(_eng, _rl, mask)) in cands.iter().enumerate().take(n) {
             if (chosen_bits & (1u32 << i)) != 0 {
                 continue;
             }
-            let (_eng, _rl, mask) = cands[i];
             if mask == 0 || (used_pces & mask) != 0 {
                 continue;
             }
@@ -1022,6 +1022,7 @@ fn alloc_ce_channel_objects(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn init_extra_lane(
     g: &mut Ga10xGpu,
@@ -1075,7 +1076,8 @@ fn init_extra_lane(
     res?;
     g.arm_scrub_watch(chid);
     // SAFETY: caller holds `nv_rs_rmapi_node_lock`, serializing `SCRUB_PB_WORDS`.
-    let dwords = unsafe { ce::encode_init_push_class(copy_class, extra_sem_va(idx), 1, slot_scratch()) }
+    let words = unsafe { slot_scratch() };
+    let dwords = ce::encode_init_push_class(copy_class, extra_sem_va(idx), 1, words)
         .ok_or(EINVAL)?;
     submit_push_extra(g, idx, dwords, 1, 0)?;
     if !ga10x_gsp::poll_sleep(INIT_TIMEOUT_US, || {
@@ -1229,7 +1231,16 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     for c_idx in 0..extra_limit {
         let (eng_k, rl_k, mask_k) = candidates[1 + c_idx];
         let slot_k = g.scrub.extra_count as usize;
-        if let Err(e) = init_extra_lane(g, slot_k, root, chan_class, copy_class, mthd_size, eng_k, rl_k) {
+        if let Err(e) = init_extra_lane(
+            g,
+            slot_k,
+            root,
+            chan_class,
+            copy_class,
+            mthd_size,
+            eng_k,
+            rl_k,
+        ) {
             ga10x_gsp::note(
                 g.pci,
                 b"CE scrubber extra lane skipped (idx, engine, errno)\0",
@@ -1745,7 +1756,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         return Err(ENOMEM);
     }
     let limit = ring_limit(g);
-    let chunks = ((bytes + wave_bytes - 1) / wave_bytes) as u32;
+    let chunks = bytes.div_ceil(wave_bytes) as u32;
     // Nothing of this range is pushed yet, so the caller sync-zeros it and the CE
     // keeps the earlier spans.
     if let Err(e) = drain_for(g, chunks, limit) {
@@ -1786,7 +1797,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
             }
             ring_dirty[0] = true;
             let extra_n = g.scrub.extra_count as usize;
-            for k in 0..extra_n {
+            for (k, seeded) in extra_seeded.iter_mut().enumerate().take(extra_n) {
                 let (off, len) = stripe_span(wave, lanes, k + 1);
                 let Some((dw, cov)) =
                     encode_scrub_push_at(cur.wrapping_add(off), len, extra_sem_va(k), seq)
@@ -1796,11 +1807,11 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
                 if dw == 0 || cov != len {
                     return fail_submit(g, EINVAL);
                 }
-                let seed = !extra_seeded[k];
+                let seed = !*seeded;
                 if let Err(e) = stage_push_extra(g, k, dw, seq, prev_global, seed) {
                     return fail_submit(g, e);
                 }
-                extra_seeded[k] = true;
+                *seeded = true;
                 ring_dirty[1 + k] = true;
             }
             wave
@@ -1827,10 +1838,8 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         };
         // Kick wave 0 immediately so the GPU starts zeroing while waves 1..N are staged;
         // batch doorbells for all subsequent waves until the end of `submit_range`.
-        if n == 0 {
-            if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
-                return fail_submit(g, e);
-            }
+        if n == 0 && let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
+            return fail_submit(g, e);
         }
         // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc); `n < NOTED_MAX` was
         // verified above.
@@ -2520,8 +2529,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn should_use_multi_lane_keeps_idle_small_and_1gib_frees_single_lane_and_stripes_large_or_backlogged()
-    {
+    fn should_use_multi_lane_policy() {
         // Single-lane GPUs never stripe.
         assert!(!should_use_multi_lane(1, 3 << 30, 0));
         assert!(!should_use_multi_lane(1, 3 << 30, 16));

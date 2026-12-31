@@ -385,7 +385,14 @@ fn a_request_that_may_not_wait_leaves_everything_as_it_was() {
         ask(&mut table, &mut engine, &mut wait),
         Err((status::INSUFFICIENT_RESOURCES, true))
     );
-    assert_eq!(wait, gpu::ScrubWait::Owed { gpu: 7, seq: 1, earliest: 1 });
+    assert_eq!(
+        wait,
+        gpu::ScrubWait::Owed {
+            gpu: 7,
+            seq: 1,
+            earliest: 1
+        }
+    );
     assert_eq!((table.scrub_pending(7), engine.rearms), (1, 0));
     assert!(engine.waits.is_empty() && engine.zeros.is_empty());
     assert!(engine.active && !table.video_held(7));
@@ -438,7 +445,14 @@ fn large_unlocked_alloc_promotes_scrub_wait_to_frontier_across_wrap() {
         ),
         Err(status::INSUFFICIENT_RESOURCES)
     );
-    assert_eq!(wait, gpu::ScrubWait::Owed { gpu: 7, seq: 1, earliest: 1 });
+    assert_eq!(
+        wait,
+        gpu::ScrubWait::Owed {
+            gpu: 7,
+            seq: 1,
+            earliest: 1
+        }
+    );
 
     // Large alloc (>= 512 MiB) but < 25% of 8 GiB heap keeps exact earliest_unblock seq.
     let (mut table, mut engine) = setup(1, 5);
@@ -457,7 +471,14 @@ fn large_unlocked_alloc_promotes_scrub_wait_to_frontier_across_wrap() {
         ),
         Err(status::INSUFFICIENT_RESOURCES)
     );
-    assert_eq!(wait, gpu::ScrubWait::Owed { gpu: 7, seq: 1, earliest: 1 });
+    assert_eq!(
+        wait,
+        gpu::ScrubWait::Owed {
+            gpu: 7,
+            seq: 1,
+            earliest: 1
+        }
+    );
 
     // Huge alloc (>= 512 MiB and >= 25% of heap) promotes wait to newest frontier (across wrap),
     // and keeps the earliest-fit seq as the fallback target.
@@ -477,7 +498,14 @@ fn large_unlocked_alloc_promotes_scrub_wait_to_frontier_across_wrap() {
         ),
         Err(status::INSUFFICIENT_RESOURCES)
     );
-    assert_eq!(wait, gpu::ScrubWait::Owed { gpu: 7, seq: 4, earliest: u32::MAX });
+    assert_eq!(
+        wait,
+        gpu::ScrubWait::Owed {
+            gpu: 7,
+            seq: 4,
+            earliest: u32::MAX
+        }
+    );
 
     // Locked wait (`ScrubWait::Inside`) keeps exact earliest_unblock seq even for huge alloc.
     let (mut table, mut engine) = setup(u32::MAX, 4);

@@ -255,8 +255,8 @@ fn super_surface_constant_matches_pmu_surface_size() {
         u64::from(GM206_SUPER_SURFACE_BYTES),
         pmu_surface_size::super_surface(0x1c, || panic!("unused on GM206")).bytes
     );
-    assert!(GM206_SURFACE_MAPPED_PAGES * 0x1000 >= GM206_SURFACE_ZERO_BYTES);
-    assert!(GM206_SURFACE_ZERO_BYTES >= u64::from(GM206_SUPER_SURFACE_BYTES));
+    const { assert!(GM206_SURFACE_MAPPED_PAGES * 0x1000 >= GM206_SURFACE_ZERO_BYTES) };
+    const { assert!(GM206_SURFACE_ZERO_BYTES >= GM206_SUPER_SURFACE_BYTES as u64) };
 }
 
 #[test]

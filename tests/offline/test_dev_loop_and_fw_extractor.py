@@ -2265,7 +2265,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 pointers[bundle + 16 + 16 * index] = descriptor(address)
         for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
                         *mod.GP104_WPR_DESCRIPTORS, *mod.GP104_NVENC_DESCRIPTORS,
-                        *mod.GP100_WPR_DESCRIPTORS, *mod.GM107_GR_DESCRIPTORS):
+                        *mod.GP100_WPR_DESCRIPTORS, *mod.GM107_GR_DESCRIPTORS,
+                        *mod.GM206_WPR_DESCRIPTORS):
             descriptor(address)
 
         def table(path):

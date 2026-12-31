@@ -2308,8 +2308,17 @@ class TestExtractGv100Firmware(unittest.TestCase):
                     hdr = bytearray(gm20x_blob[:48])
                     struct.pack_into("<I", hdr, 12, len(kept))
                     bad_pack = root / f"gm20x-missing-{drop_tag:x}.fw"
-                    bad_pack.write_bytes(bytes(hdr) + b"".join(kept) + gm20x_blob[48 + 64 * gm20x_count:])
-                    with self.subTest(drop_unload_tag=hex(drop_tag)), self.assertRaises(SystemExit):
+                    # Preserve payload offsets with a 64-byte zero gap where the dropped row sat.
+                    bad_pack.write_bytes(
+                        bytes(hdr)
+                        + b"".join(kept)
+                        + (b"\x00" * 64)
+                        + gm20x_blob[48 + 64 * gm20x_count:]
+                    )
+                    with self.subTest(drop_unload_tag=hex(drop_tag)), self.assertRaisesRegex(
+                        SystemExit,
+                        rf"missing required gm20x records.*0x11413e8.*{drop_tag:#x}",
+                    ):
                         mod.verify_pack(bad_pack, "gm20x")
                 gp100 = table(root / "gp100.fw")
                 gp104 = table(root / "gp104-runtime.fw")

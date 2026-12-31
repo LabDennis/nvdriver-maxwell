@@ -478,6 +478,8 @@ pub struct KernelGpu {
     // GM206 WPR1 primary whose ACR unload a failed teardown left pending (0 = none), retried
     // on the next open so the lock does not outlive the owner.
     gm206_pending_wpr: AtomicU64,
+    // True when probe saw `dsn == 0` while a non-zero-DSN retained WPR1 record existed at this BDF/boot0.
+    gm206_pending_wpr_unverified: AtomicBool,
     // Monotonic owner generation & verified 128-bit silicon fuse UUID for GV100
     // cross-rebind P0/VOLT recovery authority.
     gv100_owner_gen: u64,
@@ -915,6 +917,38 @@ impl GpuLease {
             return Err(-19);
         }
         unsafe { Ok((*self.raw.as_ptr()).boot) }
+    }
+    /// Resolves any unverified GM206 pending-WPR1 obligation by re-reading live PCI DSN before
+    /// preparing a new WPR1. Fails closed (`Err(-11)`) while DSN stays unreadable (`0`) and a
+    /// non-zero-DSN record exists for this BDF/boot0.
+    pub(crate) fn refresh_gm206_pending_wpr(&self) -> Result<Option<u64>, i32> {
+        // SAFETY: live pinned lease; `pci_identity`/`boot` are immutable and `gm206_*`/`pci_dsn` are atomic.
+        unsafe {
+            let gpu = &*self.raw.as_ptr();
+            if gpu.gm206_pending_wpr_unverified.load(Ordering::Acquire) {
+                let dsn = gpu.read_pci_dsn();
+                if dsn == 0 {
+                    return Err(-11);
+                }
+                gpu.pci_dsn.store(dsn, Ordering::Release);
+                if let Some(id) = gpu.pci_identity {
+                    match load_retained_gm206_pending_wpr(id, dsn, gpu.boot.boot0) {
+                        RetainedGm206WprLoad::Verified(primary) => {
+                            gpu.gm206_pending_wpr.store(primary, Ordering::Release);
+                            gpu.gm206_pending_wpr_unverified
+                                .store(false, Ordering::Release);
+                        }
+                        RetainedGm206WprLoad::None => {
+                            gpu.gm206_pending_wpr_unverified
+                                .store(false, Ordering::Release);
+                        }
+                        RetainedGm206WprLoad::IdentityUnverified => return Err(-11),
+                    }
+                }
+            }
+            let raw = gpu.gm206_pending_wpr.load(Ordering::Acquire);
+            Ok((raw != 0).then_some(raw))
+        }
     }
     /// Returns the GM206 WPR1 primary whose ACR unload is still pending, if any.
     pub(crate) fn gm206_pending_wpr(&self) -> Option<u64> {
@@ -2328,6 +2362,7 @@ impl KernelGpu {
                 legacy_pcie_handed_off: AtomicBool::new(false),
                 legacy_pcie_identity_unverified: AtomicBool::new(false),
                 gm206_pending_wpr: AtomicU64::new(0),
+                gm206_pending_wpr_unverified: AtomicBool::new(false),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),
@@ -2587,6 +2622,10 @@ impl KernelGpu {
                 self.gm206_pending_wpr,
             );
             ptr::write(
+                ptr::addr_of_mut!((*storage).gm206_pending_wpr_unverified),
+                self.gm206_pending_wpr_unverified,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).gv100_owner_gen),
                 self.gv100_owner_gen,
             );
@@ -2661,11 +2700,18 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         if let Ok(retained) = load_retained_gp100_baseline_verified(id, dsn, boot0) {
             (*storage).gp100_hbm_baseline.store(retained, Ordering::Release);
         }
-        let retained_wpr = load_retained_gm206_pending_wpr(id, dsn, boot0);
-        if retained_wpr != 0 {
-            (*storage)
-                .gm206_pending_wpr
-                .store(retained_wpr, Ordering::Release);
+        match load_retained_gm206_pending_wpr(id, dsn, boot0) {
+            RetainedGm206WprLoad::Verified(retained_wpr) => {
+                (*storage)
+                    .gm206_pending_wpr
+                    .store(retained_wpr, Ordering::Release);
+            }
+            RetainedGm206WprLoad::IdentityUnverified => {
+                (*storage)
+                    .gm206_pending_wpr_unverified
+                    .store(true, Ordering::Release);
+            }
+            RetainedGm206WprLoad::None => {}
         }
         if has_any_retained_legacy_pcie_slot() {
             let silicon_uuid =
@@ -3056,11 +3102,19 @@ fn clear_retained_gp100_baseline(id: PciIdentity, dsn: u64, boot0: u32) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedGm206WprLoad {
+    None,
+    Verified(u64),
+    IdentityUnverified,
+}
+
 struct RetainedGm206Wpr {
     bdf_key: u64,
     dsn: u64,
     boot0: u32,
     primary: u64,
+    module_pinned: bool,
 }
 
 const EMPTY_RETAINED_GM206_WPR: RetainedGm206Wpr = RetainedGm206Wpr {
@@ -3068,6 +3122,7 @@ const EMPTY_RETAINED_GM206_WPR: RetainedGm206Wpr = RetainedGm206Wpr {
     dsn: 0,
     boot0: 0,
     primary: 0,
+    module_pinned: false,
 };
 
 struct RetainedGm206WprTable(UnsafeCell<[RetainedGm206Wpr; 32]>);
@@ -3088,51 +3143,90 @@ fn retain_gm206_pending_wpr_for_identity(
     }
     let dsn = normalize_dsn(dsn);
     let key = gp100_bdf_key(id);
-    let _guard = ClockRetentionGuard::lock();
-    // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GM206_WPRS`.
-    let slots = unsafe { &mut *RETAINED_GM206_WPRS.0.get() };
-    if let Some(slot) = slots
-        .iter_mut()
-        .find(|s| (s.bdf_key, s.dsn, s.boot0) == (key, dsn, boot0))
-    {
-        slot.primary = primary;
-        return true;
-    }
-    let Some(slot) = slots.iter_mut().find(|s| s.bdf_key == 0) else {
+    // SAFETY: acquires a balanced `THIS_MODULE` reference before storing an obligation in static state.
+    let got_pin = unsafe { nv_rs_gpu_module_get() };
+    if !got_pin {
         return false;
+    }
+    let (stored, release_extra_pin) = {
+        let _guard = ClockRetentionGuard::lock();
+        // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GM206_WPRS`.
+        let slots = unsafe { &mut *RETAINED_GM206_WPRS.0.get() };
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| (s.bdf_key, s.dsn, s.boot0) == (key, dsn, boot0))
+        {
+            slot.primary = primary;
+            let extra = slot.module_pinned;
+            slot.module_pinned = true;
+            (true, extra)
+        } else if let Some(slot) = slots.iter_mut().find(|s| s.bdf_key == 0) {
+            *slot = RetainedGm206Wpr {
+                bdf_key: key,
+                dsn,
+                boot0,
+                primary,
+                module_pinned: true,
+            };
+            (true, false)
+        } else {
+            (false, true)
+        }
     };
-    *slot = RetainedGm206Wpr {
-        bdf_key: key,
-        dsn,
-        boot0,
-        primary,
-    };
-    true
+    if release_extra_pin {
+        // SAFETY: matches the balanced `nv_rs_gpu_module_get` acquired above outside the lock.
+        unsafe { nv_rs_gpu_module_put() };
+    }
+    stored
 }
 
-fn load_retained_gm206_pending_wpr(id: PciIdentity, dsn: u64, boot0: u32) -> u64 {
+fn load_retained_gm206_pending_wpr(
+    id: PciIdentity,
+    dsn: u64,
+    boot0: u32,
+) -> RetainedGm206WprLoad {
     let dsn = normalize_dsn(dsn);
     let key = gp100_bdf_key(id);
     let _guard = ClockRetentionGuard::lock();
     // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GM206_WPRS`.
     let slots = unsafe { &*RETAINED_GM206_WPRS.0.get() };
-    slots
+    if let Some(slot) = slots
         .iter()
         .find(|s| (s.bdf_key, s.dsn, s.boot0) == (key, dsn, boot0) && s.primary != 0)
-        .map_or(0, |s| s.primary)
+    {
+        return RetainedGm206WprLoad::Verified(slot.primary);
+    }
+    if dsn == 0
+        && slots
+            .iter()
+            .any(|s| s.bdf_key == key && s.boot0 == boot0 && s.dsn != 0 && s.primary != 0)
+    {
+        return RetainedGm206WprLoad::IdentityUnverified;
+    }
+    RetainedGm206WprLoad::None
 }
 
 fn clear_retained_gm206_pending_wpr(id: PciIdentity, dsn: u64, boot0: u32) {
     let dsn = normalize_dsn(dsn);
     let key = gp100_bdf_key(id);
-    let _guard = ClockRetentionGuard::lock();
-    // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GM206_WPRS`.
-    let slots = unsafe { &mut *RETAINED_GM206_WPRS.0.get() };
-    if let Some(slot) = slots
-        .iter_mut()
-        .find(|s| (s.bdf_key, s.dsn, s.boot0) == (key, dsn, boot0))
-    {
-        *slot = EMPTY_RETAINED_GM206_WPR;
+    let release_pin = {
+        let _guard = ClockRetentionGuard::lock();
+        // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GM206_WPRS`.
+        let slots = unsafe { &mut *RETAINED_GM206_WPRS.0.get() };
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| (s.bdf_key, s.dsn, s.boot0) == (key, dsn, boot0))
+        {
+            let pinned = slot.module_pinned;
+            *slot = EMPTY_RETAINED_GM206_WPR;
+            pinned
+        } else {
+            false
+        }
+    };
+    if release_pin {
+        // SAFETY: matches the `nv_rs_gpu_module_get` acquired when this slot was retained.
+        unsafe { nv_rs_gpu_module_put() };
     }
 }
 
@@ -7881,28 +7975,59 @@ mod pm_tests {
             is_virtfn: false,
         };
         let (dsn, boot0, primary) = (0xfeed_face_cafe_beef, 0x1260_00a1, 0x0000_0000_fde0_0000);
-        // Identity isolation across non-zero DSN, zero DSN, and boot0.
+        unsafe extern "C" {
+            fn fixture_module_pins() -> u32;
+            fn fixture_pci_set_dsn(pci: *mut c_void, dsn: u64);
+        }
+        // SAFETY: host fixture exposes isolated module pin counter.
+        let pins_before = unsafe { fixture_module_pins() };
+        // Identity isolation across non-zero DSN, zero DSN, boot0, and unreadable DSN (0).
         assert!(retain_gm206_pending_wpr_for_identity(
             id, dsn, boot0, primary
         ));
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before + 1);
+        // Updating the same entry keeps a single balanced module pin.
+        assert!(retain_gm206_pending_wpr_for_identity(
+            id, dsn, boot0, primary
+        ));
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before + 1);
+        // Unreadable DSN (0) with a non-zero-DSN record at this BDF/boot0 stays unverified.
+        assert_eq!(
+            load_retained_gm206_pending_wpr(id, 0, boot0),
+            RetainedGm206WprLoad::IdentityUnverified
+        );
         assert!(retain_gm206_pending_wpr_for_identity(
             id,
             0,
             boot0,
             primary + 0x10_0000
         ));
-        assert_eq!(load_retained_gm206_pending_wpr(id, dsn, boot0), primary);
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before + 2);
+        assert_eq!(
+            load_retained_gm206_pending_wpr(id, dsn, boot0),
+            RetainedGm206WprLoad::Verified(primary)
+        );
         assert_eq!(
             load_retained_gm206_pending_wpr(id, 0, boot0),
-            primary + 0x10_0000
+            RetainedGm206WprLoad::Verified(primary + 0x10_0000)
         );
-        assert_eq!(load_retained_gm206_pending_wpr(id, dsn + 1, boot0), 0);
-        assert_eq!(load_retained_gm206_pending_wpr(id, dsn, boot0 + 1), 0);
+        assert_eq!(
+            load_retained_gm206_pending_wpr(id, dsn + 1, boot0),
+            RetainedGm206WprLoad::None
+        );
+        assert_eq!(
+            load_retained_gm206_pending_wpr(id, dsn, boot0 + 1),
+            RetainedGm206WprLoad::None
+        );
         clear_retained_gm206_pending_wpr(id, 0, boot0);
         clear_retained_gm206_pending_wpr(id, dsn, boot0);
-        assert_eq!(load_retained_gm206_pending_wpr(id, dsn, boot0), 0);
+        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
+        assert_eq!(
+            load_retained_gm206_pending_wpr(id, dsn, boot0),
+            RetainedGm206WprLoad::None
+        );
 
-        // End-to-end survival across close_resources -> fresh bind -> set_gm206_pending_wpr(0).
+        // End-to-end survival across close_resources -> unreadable DSN (-11) -> readable DSN -> clear.
         let id2 = PciIdentity {
             domain: 0,
             bus: 0x02,
@@ -7930,6 +8055,7 @@ mod pm_tests {
         unsafe {
             let pci1 = fixture_pci_create();
             assert!(!pci1.is_null());
+            fixture_pci_set_dsn(pci1, dsn);
             let storage1 = std::boxed::Box::into_raw(std::boxed::Box::new(
                 core::mem::MaybeUninit::<KernelGpu>::uninit(),
             ));
@@ -7967,10 +8093,20 @@ mod pm_tests {
             nv_rs_gpu_release_driver(raw1);
             assert_eq!(fixture_pci_close(pci1), 0);
             drop(std::boxed::Box::from_raw(storage1));
-            assert_eq!(load_retained_gm206_pending_wpr(id2, 0, boot0), primary);
+            assert_eq!(fixture_module_pins(), pins_before + 1);
+            assert_eq!(
+                load_retained_gm206_pending_wpr(id2, dsn, boot0),
+                RetainedGm206WprLoad::Verified(primary)
+            );
+            assert_eq!(
+                load_retained_gm206_pending_wpr(id2, 0, boot0),
+                RetainedGm206WprLoad::IdentityUnverified
+            );
 
+            // Second bind starts with unreadable DSN (0): must preserve record and fail closed (-11).
             let pci2 = fixture_pci_create();
             assert!(!pci2.is_null());
+            fixture_pci_set_dsn(pci2, 0);
             let storage2 = std::boxed::Box::into_raw(std::boxed::Box::new(
                 core::mem::MaybeUninit::<KernelGpu>::uninit(),
             ));
@@ -8001,11 +8137,18 @@ mod pm_tests {
             );
             {
                 let lease2 = GpuLease::acquire_pinned(raw2).unwrap();
+                assert_eq!(lease2.refresh_gm206_pending_wpr(), Err(-11));
+                fixture_pci_set_dsn(pci2, dsn);
+                assert_eq!(lease2.refresh_gm206_pending_wpr(), Ok(Some(primary)));
                 assert_eq!(lease2.gm206_pending_wpr(), Some(primary));
                 lease2.set_gm206_pending_wpr(0);
                 assert_eq!(lease2.gm206_pending_wpr(), None);
             }
-            assert_eq!(load_retained_gm206_pending_wpr(id2, 0, boot0), 0);
+            assert_eq!(fixture_module_pins(), pins_before);
+            assert_eq!(
+                load_retained_gm206_pending_wpr(id2, dsn, boot0),
+                RetainedGm206WprLoad::None
+            );
             nv_rs_gpu_mark_removed(raw2);
             fixture_pci_remove(pci2);
             nv_rs_gpu_release_driver(raw2);

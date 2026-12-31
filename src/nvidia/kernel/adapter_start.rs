@@ -4989,7 +4989,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let mut fault_intr_on = false;
     let init_res: Result<(u64, bool), i32> = (|| {
         // A teardown that could not unload GM206 WPR1 left it locked: retry before preparing a new one.
-        if let Some(primary) = lease.gm206_pending_wpr() {
+        if let Some(primary) = lease.refresh_gm206_pending_wpr()? {
             let res = unload_gm206_acr_verified(&mut guard, pci, profile.id, &legacy_fw, primary);
             lease.set_gm206_pending_wpr(if res.is_ok() { 0 } else { primary });
         }

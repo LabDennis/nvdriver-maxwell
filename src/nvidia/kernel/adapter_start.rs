@@ -5051,7 +5051,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 nv_rs_bringup_note(pci, NOTE_LEGACY_LS_SCTL, packed);
                             }
                             if matches!(result, Ok(0))
-                                || matches!(wpr_bounds, Ok((s, l)) if s <= l)
+                                || !matches!(wpr_bounds, Ok((s, l)) if s > l)
                             {
                                 gm206_wpr_primary = Some(setup.wpr.primary);
                             }

@@ -2560,6 +2560,10 @@ impl KernelGpu {
                 self.legacy_pcie_identity_unverified,
             );
             ptr::write(
+                ptr::addr_of_mut!((*storage).gm206_pending_wpr),
+                self.gm206_pending_wpr,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).gv100_owner_gen),
                 self.gv100_owner_gen,
             );

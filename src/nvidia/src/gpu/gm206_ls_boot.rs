@@ -407,6 +407,7 @@ fn clear_message_irq<R: RegisterIo>(io: &mut R) {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn send_acr_rpc<R: RegisterIo>(
     io: &mut R,
     stage: Stage,

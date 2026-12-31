@@ -25,7 +25,6 @@ const TEST_DMEM: usize = 0xa000;
 struct MockGpu {
     dmem: std::vec::Vec<u8>,
     dmem_ptr: usize,
-    dmem_write: bool,
     dmem_auto: bool,
     pmu_sctl: u32,
     pmu_cpuctl: u32,
@@ -55,7 +54,6 @@ impl MockGpu {
         let mut gpu = Self {
             dmem: std::vec![0u8; TEST_DMEM],
             dmem_ptr: 0,
-            dmem_write: false,
             dmem_auto: false,
             pmu_sctl: 0x7021,
             pmu_cpuctl: 0x50,
@@ -186,7 +184,6 @@ impl RegisterIo for MockGpu {
             DMEMC => {
                 assert_eq!(val & (1 << 28), 0, "GM206 must use plain DMEM port");
                 self.dmem_ptr = (val & 0xfffc) as usize;
-                self.dmem_write = (val & (1 << 24)) != 0;
                 self.dmem_auto = (val & ((1 << 24) | (1 << 25))) != 0;
             }
             DMEMD => {

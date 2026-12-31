@@ -2931,7 +2931,8 @@ fn falcon_debug_fused(guard: &mut LockedGpuRegisters, falcon_base: u32) -> bool 
 }
 
 fn gm206_wpr_region(vram_bytes: u64) -> Option<nv_rs_core::gpu::gp106_acr::WprRegion> {
-    let shadow = vram_bytes.checked_sub(GM206_WPR_BELOW_TOP)? & !(u64::from(GM206_WPR_REGION_BYTES) - 1);
+    let shadow =
+        vram_bytes.checked_sub(GM206_WPR_BELOW_TOP)? & !(u64::from(GM206_WPR_REGION_BYTES) - 1);
     let (_, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(
         nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm206,
         vram_bytes,

@@ -1,7 +1,7 @@
 //! GP106 mapped, synchronous HS runner (_nv028470rm, DMA index 1).
 //! The owner supplies real VM publication and retirement services. Reset,
 //! binding, loader transfer, CPU start and halt use the selected GP106 leaves.
-use super::{gp106_sec2_boot as boot, gp106_sec2_control as control};
+use super::{falcon_cpu, gp106_sec2_boot as boot, gp106_sec2_control as control};
 use crate::mmu::gp106_sec2::Mapping;
 use nv_rs_abi::NvStatus;
 
@@ -168,7 +168,7 @@ pub fn run<I: Services>(
         || state.resources.pinned
         || state.resources.space
         || state.resources.instance
-        || u32::from_le_bytes(descriptor[0x20..0x24].try_into().unwrap()) != 1
+        || crate::le::idx::u32(descriptor, 0x20) != 1
     {
         return Err(Error::State);
     }
@@ -202,7 +202,7 @@ pub fn run<I: Services>(
         loader.load(io, descriptor).map_err(Error::Loader)?;
         // Keep ownership when the result of issuing CPU start is uncertain.
         state.resources.running = true;
-        boot::start(io).map_err(Error::Loader)?;
+        falcon_cpu::start(io, boot::BASE).map_err(|error| Error::Loader(error.into()))?;
         state.poll_and_retire(io)
     })();
     if matches!(outcome, Err(Error::Executed(_))) {

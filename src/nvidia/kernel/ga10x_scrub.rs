@@ -70,7 +70,7 @@ const INIT_TIMEOUT_US: u64 = 500_000;
 /// memory, which every load queues. Stock's waits end after `GPU_TIMEOUT_DEFAULT` (`_scrubWaitAndSave`,
 /// `scrubberDestruct`): 4 s, or 30 s in compute mode (`osGetTimeoutParams`, `os.c:2005`; 1.8 s on a vGPU host):
 /// stock divergence SD-255.
-const SCRUB_TIMEOUT_US: u64 = 2_000_000;
+pub(crate) const SCRUB_TIMEOUT_US: u64 = 2_000_000;
 /// Minimum cooldown between `SCRUB_VAS` retirement retries once `SCRUB_CLIENT` is
 /// confirmed stopped, preventing ordinary allocator settlement from stalling other
 /// RMAPI clients under `nv_rs_rmapi_node_lock`.
@@ -137,6 +137,8 @@ pub(crate) struct CeScrubber {
     /// `last_submit.wrapping_add(1).max(1)` so seq 0 is never a fence target
     /// (`scrub_seq_reached(0, 0)` is true).
     last_submit: u32,
+    /// How many channels this GPU has had. The seqs of each begin at 1.
+    pub(crate) channel: u32,
     /// `retire` stopped `SCRUB_CLIENT`. False when the client is still live.
     retire_clean: bool,
     /// `retire` ran and the RM node has not yet disarmed or held this gpu.
@@ -333,6 +335,8 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
         PB_OFF + slot * PB_SLOT_BYTES
     };
     let pb_va = SCRUB_GPFIFO_VA + pb_off;
+    // SAFETY: All entry points run under `nv_rs_rmapi_node_lock` (module doc), serializing
+    // access to `SCRUB_PB_WORDS` and `SCRUB_PB_BYTES`, and `dwords <= MAX_PUSH_DWORDS` above.
     unsafe {
         let words = &*core::ptr::addr_of!(SCRUB_PB_WORDS);
         let bytes = &mut *core::ptr::addr_of_mut!(SCRUB_PB_BYTES);
@@ -560,6 +564,8 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
         objs::put_memdesc(p, l.mthdbuf_mem, g.scrub.mthd_pa, mthd_size, 1, 0)?;
         fw::wr32(p, l.h_phys_channel_group, SCRUB_GROUP).map_err(e)?;
         fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
+        // SAFETY: `nv_rs_os_tgid` reads the current task's thread-group ID with no pointer
+        // arguments or memory-safety preconditions.
         fw::wr32(p, l.process_id, unsafe { objs::nv_rs_os_tgid() }).map_err(e)?;
         let st = g.rm_alloc(SCRUB_CLIENT, SCRUB_DEVICE, SCRUB_CHAN, chan_class, p)?;
         if st != 0 {
@@ -596,6 +602,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     .ok_or(EINVAL)?;
     submit_and_wait(g, dwords, 1, INIT_TIMEOUT_US)?;
 
+    g.scrub.channel = g.scrub.channel.wrapping_add(1);
     g.scrub.state = STATE_ACTIVE;
     ga10x_gsp::note(
         g.pci,
@@ -728,6 +735,8 @@ pub(crate) fn copy(g: &mut Ga10xGpu, path: ce::CopyPath<'_>) -> ce::ScrubCeOutco
     let mut done = 0;
     while done < bytes {
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
+        // SAFETY: All entry points run under `nv_rs_rmapi_node_lock`, serializing exclusive
+        // access to `SCRUB_PB_WORDS` for the duration of `encode_copy_at`.
         let encoded = unsafe {
             let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
             ce::encode_copy_at(path, done, SCRUB_SEM_VA, seq, words)
@@ -883,6 +892,12 @@ pub(crate) fn sample(g: &mut Ga10xGpu) -> Option<u32> {
     read_sem(g)
 }
 
+/// Whether nothing is left to wait for: scrub `seq` of the channel with the number `channel` has ended, or that channel
+/// has stopped or was made anew.
+pub(crate) fn wait_over(g: &mut Ga10xGpu, channel: u32, seq: u32) -> bool {
+    g.scrub.channel != channel || sample(g).is_none_or(|done| ce::scrub_seq_reached(done, seq))
+}
+
 /// Consumes a scrub-channel RC or a retire the RM node has not handled yet.
 /// `Some(true)`: the client is stopped (`SCRUB_VAS` may still be quarantined, so
 /// `retired_clean` stays `false` and re-arming stays blocked until it retires).
@@ -968,10 +983,15 @@ pub(crate) fn fail(g: &mut Ga10xGpu) {
 }
 
 pub(crate) fn noted_len() -> usize {
+    // SAFETY: All entry points in this module run under `nv_rs_rmapi_node_lock` (module doc),
+    // serializing reads and writes of `NOTED_LEN`.
     unsafe { *core::ptr::addr_of!(NOTED_LEN) }
 }
 
 pub(crate) fn noted_chunk(i: usize) -> (u64, u64, u32) {
+    // SAFETY: Serialized by `nv_rs_rmapi_node_lock`. The guard below checks `i < NOTED_LEN`,
+    // and `submit_range` maintains the bounded-publication invariant `NOTED_LEN <= NOTED_MAX`,
+    // so indexing `NOTED[i]` is in bounds.
     unsafe {
         if i >= *core::ptr::addr_of!(NOTED_LEN) {
             return (0, 0, 0);
@@ -989,6 +1009,8 @@ pub(crate) fn noted_chunk(i: usize) -> (u64, u64, u32) {
 /// retires the channel and leaves the list empty.
 #[inline(never)]
 pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<(), i32> {
+    // SAFETY: All entry points in this module run under `nv_rs_rmapi_node_lock`, serializing
+    // access to `NOTED_LEN`.
     unsafe {
         *core::ptr::addr_of_mut!(NOTED_LEN) = 0;
     }
@@ -1019,11 +1041,13 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
     while rem > 0 {
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
         let Some((dwords, covered)) = encode_scrub_push(g, cur, rem, seq) else {
+            // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
             unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
             let _ = retire(g);
             return Err(EINVAL);
         };
         if dwords == 0 || covered == 0 || covered > rem || n >= NOTED_MAX {
+            // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
             unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
             let _ = retire(g);
             return Err(EINVAL);
@@ -1031,15 +1055,19 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         // A short chunk makes more pushes than `bytes / MAX_PUSH_BYTES`. Drain again so
         // the GPFIFO is not overrun. The PMA spec does not describe this ring.
         if let Err(e) = drain_for(g, 1, GPFIFO_ROOM) {
+            // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
             unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
             let _ = retire(g);
             return Err(e);
         }
         if let Err(e) = submit_push(g, dwords, seq) {
+            // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
             unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
             let _ = retire(g);
             return Err(e);
         }
+        // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc); `n < NOTED_MAX` was
+        // verified above.
         unsafe {
             (*core::ptr::addr_of_mut!(NOTED))[n] = NotedChunk {
                 base: cur,
@@ -1051,6 +1079,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         cur = cur.wrapping_add(covered);
         rem -= covered;
     }
+    // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc); `n <= NOTED_MAX`.
     unsafe {
         *core::ptr::addr_of_mut!(NOTED_LEN) = n;
     }
@@ -1174,7 +1203,7 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use core::ffi::c_void;
 
@@ -2012,9 +2041,50 @@ mod tests {
         });
     }
 
+    /// Used runs of video memory lie one after the other in the buffer, whose chunks they do not line up with: each
+    /// push names the video memory and the place in the buffer that belong together, in both directions.
+    #[test]
+    fn a_sleep_copy_packs_the_used_runs() {
+        const MIB: u64 = 1 << 20;
+        // where the stub puts the first chunk of 2 MiB; the others follow
+        const DMA: u64 = 0x1_0000_0000;
+        let runs = [(0u64, MIB), (0x4000_0000, 2 * MIB), (0x8000_1000, 0x3000)].map(|(base, bytes)| {
+            nv_rs_core::rmapi::memory::Extent { base, last: base + bytes - 1 }
+        });
+        with_test_ring(0x7777_00fb, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            let buffer = sleep_copy::SleepBuffer::new(g.pci, 4 * MIB).expect("test buffer");
+            for save in [true, false] {
+                let first = g.scrub.last_submit;
+                // the semaphore says that every push has ended
+                g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, first + 4).expect("semaphore");
+                assert_eq!(sleep_copy::copy_runs(g, runs.into_iter(), &buffer, save), Ok(()));
+                assert_eq!(g.scrub.last_submit, first + 4);
+                let pushes = [
+                    (0, DMA, MIB),
+                    (0x4000_0000, DMA + MIB, MIB),
+                    (0x4000_0000 + MIB, DMA + 2 * MIB, MIB),
+                    (0x8000_1000, DMA + 3 * MIB, 0x3000),
+                ];
+                for (i, (vram, dma, bytes)) in (0..).zip(pushes) {
+                    let seq = first + 1 + i;
+                    // SAFETY: the test holds the GPU as the RM API lock would, so it alone uses the scratch.
+                    let words = unsafe { slot_scratch() };
+                    let push = ce::encode_vram_sysmem_copy_push(vram, dma, save, bytes, SCRUB_SEM_VA, seq, words);
+                    let (dwords, covered) = push.expect("encode");
+                    assert_eq!(covered, bytes);
+                    assert_eq!(ring_push(g, u64::from(first + i)).1, words[..dwords], "push {i}, save {save}");
+                }
+            }
+            // the runs need more than the buffer has
+            let runs = [nv_rs_core::rmapi::memory::Extent { base: 0, last: 4 * MIB }];
+            assert_eq!(sleep_copy::copy_runs(g, runs.into_iter(), &buffer, true), Err(EINVAL));
+        });
+    }
+
     /// Runs `test` on a GPU with the scrubber's ring and its USERD, the fourth page of a 64 KiB area at 16 MiB
     /// ([`RING_TEST_AREA`]) that the BAR1 window covers, as on Ampere.
-    fn with_test_ring(gpu: u32, test: impl FnOnce(&mut Ga10xGpu)) {
+    pub(crate) fn with_test_ring(gpu: u32, test: impl FnOnce(&mut Ga10xGpu)) {
         let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RegsReset;
         impl Drop for RegsReset {
@@ -2051,6 +2121,43 @@ mod tests {
         });
         // SAFETY: `dma_pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
+    }
+
+    /// The channel is up, and `last` is the last scrub that has ended.
+    pub(crate) fn scrubs_ended(g: &mut Ga10xGpu, last: u32) {
+        g.scrub.state = STATE_ACTIVE;
+        g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, last).expect("semaphore");
+    }
+
+    /// A new channel in place of the old one, after `submitted` pushes. Only the one of [`init_inner`] has ended.
+    pub(crate) fn channel_made_anew(g: &mut Ga10xGpu, submitted: u32) {
+        (g.scrub.gp_put, g.scrub.last_submit) = (submitted, submitted);
+        g.scrub.channel += 1;
+        scrubs_ended(g, 1);
+    }
+
+    /// A wait ends with its scrub, and also when that scrub cannot end any more: the channel has stopped, the GPU is
+    /// gone, or the channel was made anew, whatever the new one has to do.
+    #[test]
+    fn a_wait_is_over_when_its_scrub_cannot_end_any_more() {
+        const GPU: u32 = 0x7777_00fa;
+        with_test_ring(GPU, |g| {
+            scrubs_ended(g, 0);
+            for i in 0..3 {
+                assert_eq!(submit_range(g, i * 0x1_0000, 0x1_0000), Ok(()));
+            }
+            let over = |g: &mut Ga10xGpu, channel| [1, 2, 3].map(|seq| wait_over(g, channel, seq));
+            let old = g.scrub.channel;
+            assert_eq!(over(g, old), [false; 3]);
+            scrubs_ended(g, 2);
+            assert_eq!(over(g, old), [true, true, false]);
+            channel_made_anew(g, 3);
+            assert_eq!(over(g, old), [true; 3]);
+            assert_eq!(over(g, old + 1), [true, false, false], "its own scrubs");
+            g.scrub.state = STATE_FAILED;
+            assert_eq!(over(g, old + 1), [true; 3]);
+        });
+        assert!(crate::gsp_route::scrub_wait_over(GPU, 3)());
     }
 
     /// USERD goes to the BAR1 window, from its top, while the window has a free page, and below it otherwise.

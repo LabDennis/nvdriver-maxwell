@@ -11010,6 +11010,12 @@ fn legacy_pmu_i2c_carve_constraints_gp104_jffs_without_pbl() {
 
         fixture_prom_set(no_pbl_img.as_ptr(), no_pbl_img.len());
         populate_live_inforom(gpu_ok, pci, &mut node.gpus.facts_mut(gpu_ok).unwrap().props);
+        assert!(!(*ptr::addr_of!(INFOROM_SCAN_SCRATCH)).info.valid);
+        // Simulate a populated `gp100_inforom` snapshot from activation (SD-5111).
+        static DUMMY_INFOROM: nv_rs_core::gpu::gp100_inforom::Gp100InfoRom =
+            nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY;
+        node.gpus.facts_mut(gpu_ok).unwrap().gp100_inforom = Some(&DUMMY_INFOROM);
+        assert!(node.gpus.facts(gpu_ok).unwrap().gp100_inforom.is_some());
         // A live flat-PROM `info.valid` still fails closed on the JFFS branch.
         (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).info.valid = true;
         assert_eq!(

@@ -746,8 +746,9 @@ fn pbl_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
 /// 2) zero current blocks carry tag `b"PBL"`,
 /// 3) no two current `b"ROM"` blocks overlap in offset and length (and all stay within `0..112`),
 ///    so sequence-based reassembly cannot shadow an earlier `ROM` copy that lists `PBL`,
-/// 4) the `b"ROM"` directory object reassembles intact at size `0x40` (10 entries) or `0x70`
-///    (19 entries) with matching header tag and declared length, and
+/// 4) the `b"ROM"` directory object reassembles intact with contiguous coverage of `0..rom_len`
+///    at size `0x40` (10 entries) or `0x70` (19 entries) with matching header tag and declared
+///    length, and
 /// 5) none of the directory entries lists `b"PBL"`.
 #[inline(never)]
 fn jffs_area_confirmed_without_pbl<F: FnMut(u64) -> Option<u32>>(
@@ -797,6 +798,7 @@ fn jffs_area_confirmed_without_pbl<F: FnMut(u64) -> Option<u32>>(
     };
     if rom_skipped_corrupt
         || !matches!(rom_len, 0x40 | 0x70)
+        || rom_seen_bytes != (1u128 << rom_len) - 1
         || !same_bytes(&rom_buf[0..3], b"ROM")
         || usize::from(crate::le::idx::u16(&rom_buf, 5)) != rom_len
     {
@@ -2048,6 +2050,15 @@ mod tests {
         assert_eq!(
             read_pbl_checked_presence(|addr| im_split.dword(addr), &mut buf),
             BlockFsPblRead::AbsentInArea
+        );
+
+        // 9. Non-overlapping gapped ROM blocks (0..0x14 and 0x28..0x40, missing 0x14..0x28) -> Failed.
+        let mut im_gapped = Image::new(0x3_a600);
+        im_gapped.block(0x02, b"ROM", 0, 0, &rom64[..0x14]);
+        im_gapped.block(0x02, b"ROM", 0x28, 0, &rom64[0x28..]);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_gapped.dword(addr), &mut buf),
+            BlockFsPblRead::Failed
         );
     }
 }

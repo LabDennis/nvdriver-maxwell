@@ -136,6 +136,7 @@ GM206_WPR_DESCRIPTORS = (
     0x11492f0, 0x11493f8, 0x1148828,  # FECS BL (_nv027386rm), meta (_nv027375rm), LS sig (_nv027425rm, fid=2)
     0x114a478, 0x114a568, 0x11499e0,  # GPCCS BL (_nv029649rm), meta (_nv029639rm), LS sig (_nv029687rm, fid=3)
     0x114b0f0,  # PMU LS sig (_nv052122rm, fid=0)
+    0x114f650, 0x114f668,  # PMU LS layout and image (required by gm206 WPR composition)
 )
 
 # Direct descriptors used by the GP104 protected-region image writer.

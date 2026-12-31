@@ -2876,9 +2876,8 @@ struct LegacyAcrScratch {
     meta: [u8; 64],
 }
 
-const GM206_WPR_REGION_BYTES: u32 = 0x10_0000;
-const GM206_WPR_BELOW_TOP: u64 = 128 << 20;
-const GM206_WPR_MIN_INTERNAL: u64 = 64 << 20;
+use nv_rs_core::mmu::vram::GM206_WPR_REGION_BYTES;
+
 const GM206_WPR_ATTR: u32 = 12;
 
 #[derive(Clone, Copy)]
@@ -2931,15 +2930,11 @@ fn falcon_debug_fused(guard: &mut LockedGpuRegisters, falcon_base: u32) -> bool 
 }
 
 fn gm206_wpr_region(vram_bytes: u64) -> Option<nv_rs_core::gpu::gp106_acr::WprRegion> {
-    let shadow =
-        vram_bytes.checked_sub(GM206_WPR_BELOW_TOP)? & !(u64::from(GM206_WPR_REGION_BYTES) - 1);
     let (_, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(
         nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm206,
         vram_bytes,
     );
-    if shadow < floor.checked_add(GM206_WPR_MIN_INTERNAL)? {
-        return None;
-    }
+    let shadow = nv_rs_core::mmu::vram::gm206_wpr_shadow(vram_bytes, floor)?;
     let region = nv_rs_core::gpu::gp106_acr::WprRegion {
         primary: shadow + u64::from(GM206_WPR_REGION_BYTES),
         shadow,
@@ -3630,6 +3625,9 @@ fn unload_gm206_acr_locked(
     }
 
     let pmc = guard.read(PMC_ENABLE)?;
+    if pmc == u32::MAX || (pmc >> 20) == 0xbad {
+        return Err(-5);
+    }
     guard.write(PMC_ENABLE, pmc & !PGRAPH_BIT)?;
     let _ = guard.read(PMC_ENABLE)?;
     unsafe { nv_rs_os_busy_us(10) };
@@ -3678,6 +3676,22 @@ fn unload_gm206_acr_locked(
     Ok(())
 }
 
+/// Unloads the GM206 ACR and succeeds only when WPR1 is verified unlocked.
+#[inline(never)]
+fn unload_gm206_acr_verified(
+    guard: &mut LockedGpuRegisters,
+    pci: *mut core::ffi::c_void,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    legacy_fw: &Result<LoadedPack, firmware_pack::Error>,
+    primary: u64,
+) -> Result<(), i32> {
+    unload_gm206_acr_locked(guard, pci, chip_id, legacy_fw, Some(primary))?;
+    match read_wpr1_bounds(guard) {
+        Ok((start12, limit12)) if start12 > limit12 => Ok(()),
+        _ => Err(-5),
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn unload_gm206_acr(
@@ -3688,11 +3702,21 @@ fn unload_gm206_acr(
     wpr_primary: Option<u64>,
     engines_retired: bool,
 ) -> Result<(), i32> {
-    if wpr_primary.is_none() || !engines_retired {
+    let Some(primary) = wpr_primary else {
+        return Ok(());
+    };
+    // Without retired engines the unload is skipped, so the lock stays recorded on the GPU.
+    if !engines_retired {
+        lease.set_gm206_pending_wpr(primary);
         return Ok(());
     }
-    let mut guard = unsafe { lease.lock_register_io()? };
-    unload_gm206_acr_locked(&mut guard, pci, chip_id, legacy_fw, wpr_primary)
+    let res = match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => unload_gm206_acr_verified(&mut guard, pci, chip_id, legacy_fw, primary),
+        Err(err) => Err(err),
+    };
+    // Clear the record only once WPR1 unlock is verified; otherwise the next open retries.
+    lease.set_gm206_pending_wpr(if res.is_ok() { 0 } else { primary });
+    res
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -4957,6 +4981,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let mut gm206_ctx_size: Option<u64> = None;
     let mut fault_intr_on = false;
     let init_res: Result<(u64, bool), i32> = (|| {
+        // A teardown that could not unload GM206 WPR1 left it locked: retry before preparing a new one.
+        if let Some(primary) = lease.gm206_pending_wpr() {
+            let res = unload_gm206_acr_verified(&mut guard, pci, profile.id, &legacy_fw, primary);
+            lease.set_gm206_pending_wpr(if res.is_ok() { 0 } else { primary });
+        }
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
@@ -5085,13 +5114,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let (main_ctx_size, gm107_netlist_booted) = match init_res {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = unload_gm206_acr_locked(
-                &mut guard,
-                pci,
-                profile.id,
-                &legacy_fw,
-                gm206_wpr_primary,
-            );
+            if let Some(primary) = gm206_wpr_primary {
+                let res = unload_gm206_acr_verified(
+                    &mut guard,
+                    pci,
+                    profile.id,
+                    &legacy_fw,
+                    primary,
+                );
+                lease.set_gm206_pending_wpr(if res.is_ok() { 0 } else { primary });
+            }
             restore_retained_memory_baselines(lease, pci, &mut guard, false);
             // A diagnostic start (`bringup=`) leaves the interrupt on however it ends.
             if runtime && fault_intr_on {

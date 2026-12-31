@@ -475,6 +475,9 @@ pub struct KernelGpu {
     legacy_pcie_silicon_uuid: UnsafeCell<[u8; 16]>,
     legacy_pcie_handed_off: AtomicBool,
     legacy_pcie_identity_unverified: AtomicBool,
+    // GM206 WPR1 primary whose ACR unload a failed teardown left pending (0 = none), retried
+    // on the next open so the lock does not outlive the owner.
+    gm206_pending_wpr: AtomicU64,
     // Monotonic owner generation & verified 128-bit silicon fuse UUID for GV100
     // cross-rebind P0/VOLT recovery authority.
     gv100_owner_gen: u64,
@@ -912,6 +915,21 @@ impl GpuLease {
             return Err(-19);
         }
         unsafe { Ok((*self.raw.as_ptr()).boot) }
+    }
+    /// Returns the GM206 WPR1 primary whose ACR unload is still pending, if any.
+    pub(crate) fn gm206_pending_wpr(&self) -> Option<u64> {
+        // SAFETY: `self` holds a live pinned lease to `KernelGpu` and reads an atomic field.
+        let raw = unsafe { (*self.raw.as_ptr()).gm206_pending_wpr.load(Ordering::Acquire) };
+        (raw != 0).then_some(raw)
+    }
+    /// Records a GM206 WPR1 primary whose ACR unload must be retried.
+    pub(crate) fn set_gm206_pending_wpr(&self, primary: u64) {
+        // SAFETY: live pinned lease; `gm206_pending_wpr` is atomic.
+        unsafe {
+            (*self.raw.as_ptr())
+                .gm206_pending_wpr
+                .store(primary, Ordering::Release);
+        }
     }
     /// Returns any retained GP100 HBMPLL baseline still awaiting verified restore.
     pub(crate) fn gp100_hbm_baseline(&self) -> Option<nv_rs_core::gpu::hbm_clock::HbmCoeff> {
@@ -2300,6 +2318,7 @@ impl KernelGpu {
                 legacy_pcie_silicon_uuid: UnsafeCell::new([0u8; 16]),
                 legacy_pcie_handed_off: AtomicBool::new(false),
                 legacy_pcie_identity_unverified: AtomicBool::new(false),
+                gm206_pending_wpr: AtomicU64::new(0),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),

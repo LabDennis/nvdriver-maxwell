@@ -54,6 +54,15 @@ impl MaxwellThermalLimits {
             .filter_map(|event| self.event(event).map(|[temp, _]| temp))
             .min()
     }
+
+    /// Returns `(slowdown_c, shutdown_c)` for hwmon publication, or `None` when both are zero.
+    pub fn hwmon_limits_c(&self) -> Option<(u32, u32)> {
+        let limits = (
+            self.slowdown_temp_c().unwrap_or(0),
+            self.shutdown_temp_c().unwrap_or(0),
+        );
+        (limits.0 != 0 || limits.1 != 0).then_some(limits)
+    }
 }
 
 /// `0x20808540` and `0x20808546` on Maxwell. Stock refuses an event that is not enabled with
@@ -91,6 +100,7 @@ mod tests {
         .unwrap();
         assert_eq!(limits.shutdown_temp_c(), Some(101));
         assert_eq!(limits.slowdown_temp_c(), Some(96));
+        assert_eq!(limits.hwmon_limits_c(), Some((96, 101)));
 
         let none_enabled = MaxwellThermalLimits::read(0x110, |off| {
             if off == EVENT_USE {
@@ -102,5 +112,6 @@ mod tests {
         .unwrap();
         assert_eq!(none_enabled.shutdown_temp_c(), None);
         assert_eq!(none_enabled.slowdown_temp_c(), None);
+        assert_eq!(none_enabled.hwmon_limits_c(), None);
     }
 }

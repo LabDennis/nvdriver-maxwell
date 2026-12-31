@@ -1440,13 +1440,7 @@ pub extern "C" fn nv_rs_rmapi_hwmon_registered(gpu_id: u32) {
             .facts(gpu_id)
             .filter(|f| f.maxwell_hwmon_temp_limits_owned)
             .and_then(|f| f.maxwell_thermal_limits.as_ref())
-            .map(|limits| {
-                (
-                    limits.slowdown_temp_c().unwrap_or(0),
-                    limits.shutdown_temp_c().unwrap_or(0),
-                )
-            })
-            .filter(|&(max_c, crit_c)| max_c != 0 || crit_c != 0)
+            .and_then(|limits| limits.hwmon_limits_c())
         {
             #[cfg(all(not(test), not(nv_rs_edu_guest)))]
             nv_rs_hwmon_set_limits(gpu_id, 0, temp_max_c, temp_crit_c);
@@ -9415,6 +9409,19 @@ unsafe fn read_vbios_facts(
 /// # Safety
 /// `pci` must be null or the live owned `nv_rs_pci` token for this activation.
 #[cfg(not(nv_rs_edu_guest))]
+fn read_maxwell_prom_fan_facts(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    try_rd: impl Fn(u64) -> Option<u32> + Copy,
+) {
+    if facts.is_maxwell() {
+        facts.vbios_fan_max_duty_pct =
+            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(try_rd);
+        facts.maxwell_sci_fan_inverted =
+            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn read_vbios_facts_with_pwr_topology(
@@ -9506,14 +9513,7 @@ unsafe fn read_vbios_facts_with_pwr_topology(
             }
             facts.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-            if facts.is_maxwell() {
-                facts.vbios_fan_max_duty_pct =
-                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(
-                        try_rd,
-                    );
-                facts.maxwell_sci_fan_inverted =
-                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd);
-            }
+            read_maxwell_prom_fan_facts(facts, try_rd);
             vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
             facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             if let Some(slot) = pwr_devices.as_deref_mut() {
@@ -9903,14 +9903,7 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                 }
                 facts.vbios_fan_cooler_built =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-                if facts.is_maxwell() {
-                    facts.vbios_fan_max_duty_pct =
-                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(
-                            try_rd,
-                        );
-                    facts.maxwell_sci_fan_inverted =
-                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd);
-                }
+                read_maxwell_prom_fan_facts(facts, try_rd);
                 vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 if let Some(slot) = thermal_policy.as_deref_mut() {
@@ -10302,7 +10295,7 @@ pub(crate) unsafe fn update_live_telemetry(
             // Gate on VBIOS Fan Cooler Table active entries (`_nv037435rm` / `_nv013029rm`):
             // passive cards such as Tesla P4 keep `PWM0_SHARED` active bit set with 0% duty
             // even though no active fan cooler exists in VBIOS (`bFan2xEnabled == 0`).
-            let is_maxwell = matches!(f.arch()[0], 0x110 | 0x120);
+            let is_maxwell = f.is_maxwell();
             let sci_regs = if is_maxwell
                 && f.vbios_fan_cooler_built != Some(false)
                 && f.maxwell_sci_fan_inverted.is_some()
@@ -12675,17 +12668,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.arch()[0],
                     try_rd,
                 );
-            let new_limits = facts.maxwell_thermal_limits.as_ref().map(|limits| {
-                (
-                    limits.slowdown_temp_c().unwrap_or(0),
-                    limits.shutdown_temp_c().unwrap_or(0),
-                )
-            });
-            let has_new_limits = new_limits
-                .is_some_and(|(temp_max_c, temp_crit_c)| temp_max_c != 0 || temp_crit_c != 0);
+            let new_limits = facts
+                .maxwell_thermal_limits
+                .as_ref()
+                .and_then(|limits| limits.hwmon_limits_c());
+            let has_new_limits = new_limits.is_some();
             invalidate_old_maxwell_hwmon_limits =
                 core::mem::replace(&mut facts.maxwell_hwmon_temp_limits_owned, has_new_limits);
-            maxwell_hwmon_limits = has_new_limits.then_some(new_limits.unwrap_or((0, 0)));
+            maxwell_hwmon_limits = new_limits;
             facts.gm107_video_is_sys2clk =
                 nv_rs_core::gpu::maxwell_clock::gm107_video_is_sys2clk(facts.arch(), try_rd);
             refresh_live_pcie_link_caps(facts, pci);
@@ -21778,10 +21768,7 @@ const _: () = assert!(size_of::<MemoryReport>() == 136);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_memory_report(gpu_id: u32, pid: u32, out: *mut MemoryReport) -> bool {
     unsafe {
-        let Some(node) = RMAPI_NODE_PTR.as_mut() else {
-            return false;
-        };
-        let Some(g) = crate::ga10x::get(gpu_id) else {
+        let (Some(node), Some(g)) = (RMAPI_NODE_PTR.as_mut(), crate::ga10x::get(gpu_id)) else {
             return false;
         };
         let Ok(heap) = crate::gsp_route::heap_info(g, node, gpu_id, true) else {

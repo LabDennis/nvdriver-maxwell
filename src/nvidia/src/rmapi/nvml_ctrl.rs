@@ -17165,6 +17165,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn read_prom_vbios_fan_cooler_max_duty_pct_validates_bounds_and_failures() {
+        // Active PWM entry (type=2) with byte +3 = max_duty_pct.
+        let mut table: [u8; 30] = [
+            0x10, 0x04, 0x1a, 0x01, 0x02, 0x00, 0x14, 75, 0x3d, 0x02, 0x00, 0x10, 0x00, 0x00, 0x09,
+            0x78, 0x69, 0x00, 0x78, 0x05, 0xc0, 0x12, 0x85, 0x0b, 0x88, 0x13, 0x00, 0x64, 0x00,
+            0x00,
+        ];
+        // Valid 75%.
+        let valid_prom = fan_cooler_prom(0x9c, 0x300, &table);
+        assert_eq!(
+            try_read_prom_vbios_fan_cooler_max_duty_pct(|a| Some(prom_reader(&valid_prom)(a))),
+            Some(75)
+        );
+        // Invalid percentages: 0 and 101 return None.
+        for bad in [0u8, 101u8] {
+            table[7] = bad;
+            let bad_prom = fan_cooler_prom(0x9c, 0x300, &table);
+            assert_eq!(
+                read_prom_vbios_fan_cooler_max_duty_pct(prom_reader(&bad_prom)),
+                None
+            );
+        }
+        // Truncated table (entry_size < 0x16) returns None.
+        table[7] = 75;
+        table[2] = 0x10;
+        let trunc_prom = fan_cooler_prom(0x9c, 0x300, &table);
+        assert_eq!(
+            read_prom_vbios_fan_cooler_max_duty_pct(prom_reader(&trunc_prom)),
+            None
+        );
+        // PROM transport failure returns None.
+        assert_eq!(try_read_prom_vbios_fan_cooler_max_duty_pct(|_| None), None);
+    }
+
+    #[test]
     fn fan_cooler_built_distinguishes_active_and_passive_pascal_tables() {
         // Exact Tesla P4 (GP104 passive) Fan Cooler Table at BIT 'P' slot 0x58:
         // ver=0x10, hsz=4, esz=0x1a (26), cnt=1, entry[0].type = 0 (INVALID).

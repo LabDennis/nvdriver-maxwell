@@ -2060,9 +2060,8 @@ pub fn restore_gm107_k2200_mclk(
                     wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
                 }
                 restore_arb_regs(io, &p0, progress.arbiter_written)?;
-                fb_unblock(io, block, &mut delay_us).map_err(|e| {
+                fb_unblock(io, block, &mut delay_us).inspect_err(|_| {
                     unlock_only = true;
-                    e
                 })?;
                 return Ok(());
             }
@@ -2074,9 +2073,8 @@ pub fn restore_gm107_k2200_mclk(
                 wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
             }
             restore_arb_regs(io, &p0, progress.arbiter_written)?;
-            fb_unblock(io, block, &mut delay_us).map_err(|e| {
+            fb_unblock(io, block, &mut delay_us).inspect_err(|_| {
                 unlock_only = true;
-                e
             })?;
             Ok(())
         })();

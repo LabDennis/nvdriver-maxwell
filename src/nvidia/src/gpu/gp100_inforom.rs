@@ -594,11 +594,17 @@ fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
     tag: &[u8; 3],
     pos: u16,
     mut skipped_corrupt: Option<&mut bool>,
+    mut io_error: Option<&mut bool>,
 ) -> Option<Option<Chunk>> {
     let mut best: Option<Chunk> = None;
     let mut block = base + BLOCK;
     while block < base + size {
-        let h = prom.header(block)?;
+        let Some(h) = prom.header(block) else {
+            if let Some(flag) = io_error.as_deref_mut() {
+                *flag = true;
+            }
+            return None;
+        };
         if h.current() && h.tag[0] == tag[0] && h.tag[1] == tag[1] && h.tag[2] == tag[2] {
             if h.len == 0 || u32::from(h.len) > BLOCK - BLOCK_HEADER {
                 if let Some(flag) = skipped_corrupt.as_deref_mut() {
@@ -610,7 +616,13 @@ fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
                     None => true,
                 };
                 if replace {
-                    if prom.read_block(block, h.words)? {
+                    let Some(ok) = prom.read_block(block, h.words) else {
+                        if let Some(flag) = io_error.as_deref_mut() {
+                            *flag = true;
+                        }
+                        return None;
+                    };
+                    if ok {
                         best = Some(Chunk {
                             offset: h.offset,
                             len: h.len,
@@ -637,6 +649,7 @@ fn read_object_in_area<F: FnMut(u64) -> Option<u32>>(
     tag: &[u8; 3],
     buf: &mut [u8],
     mut skipped_corrupt: Option<&mut bool>,
+    mut io_error: Option<&mut bool>,
 ) -> Option<usize> {
     let mut fill_up_to = |buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
         while *pos < limit {
@@ -647,11 +660,22 @@ fn read_object_in_area<F: FnMut(u64) -> Option<u32>>(
                 tag,
                 *pos as u16,
                 skipped_corrupt.as_deref_mut(),
+                io_error.as_deref_mut(),
             )??;
             let start = usize::from(chunk.offset);
             let end = start.saturating_add(usize::from(chunk.len));
-            if end <= *pos || end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
+            if end <= *pos || end > buf.len() {
                 return None;
+            }
+            match prom.read_block(chunk.block, chunk.words) {
+                Some(true) => {}
+                Some(false) => return None,
+                None => {
+                    if let Some(flag) = io_error.as_deref_mut() {
+                        *flag = true;
+                    }
+                    return None;
+                }
             }
             copy(&mut buf[*pos..end], &prom.payload()[*pos - start..]);
             *pos = end;
@@ -686,7 +710,7 @@ pub fn read_object_into(
 ) -> Option<usize> {
     let mut prom = Prom::new(rd32);
     let (base, size) = prom.find_area()?;
-    read_object_in_area(&mut prom, base, size, tag, buf, None)
+    read_object_in_area(&mut prom, base, size, tag, buf, None, None)
 }
 
 /// Reads one object from a caller-located and validated JFFS area without scanning the PROM
@@ -700,7 +724,7 @@ pub fn read_object_at_into(
 ) -> Option<usize> {
     let mut prom = Prom::new(rd32);
     let (base, size) = prom.validate_area(area, size)?;
-    read_object_in_area(&mut prom, base, size, tag, buf, None)
+    read_object_in_area(&mut prom, base, size, tag, buf, None, None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -793,6 +817,7 @@ fn jffs_area_confirmed_without_pbl<F: FnMut(u64) -> Option<u32>>(
         b"ROM",
         &mut rom_buf,
         Some(&mut rom_skipped_corrupt),
+        None,
     ) else {
         return false;
     };
@@ -834,6 +859,7 @@ pub fn read_pbl_checked_presence(
         AreaLookup::Failed => BlockFsPblRead::Failed,
         AreaLookup::Found(base, size) => {
             let mut skipped_corrupt = false;
+            let mut io_error = false;
             match read_object_in_area(
                 &mut prom,
                 base,
@@ -841,6 +867,7 @@ pub fn read_pbl_checked_presence(
                 b"PBL",
                 buf,
                 Some(&mut skipped_corrupt),
+                Some(&mut io_error),
             ) {
                 Some(len) => match pbl_current_blocks_intact(&mut prom, base, size) {
                     PblBlocksAudit::Intact if !skipped_corrupt => BlockFsPblRead::FoundClean(len),
@@ -852,6 +879,7 @@ pub fn read_pbl_checked_presence(
                     }
                 },
                 None if !skipped_corrupt
+                    && !io_error
                     && jffs_area_confirmed_without_pbl(&mut prom, base, size) =>
                 {
                     BlockFsPblRead::AbsentInArea
@@ -2060,5 +2088,24 @@ mod tests {
             read_pbl_checked_presence(|addr| im_gapped.dword(addr), &mut buf),
             BlockFsPblRead::Failed
         );
+
+        // 10. Transient PROM read failure on first data-block header during initial PBL lookup
+        //     must return Failed even when the retry in jffs_area_confirmed_without_pbl succeeds.
+        let first_hdr = 0x30_0000 + u64::from(0x3_a600 + BLOCK);
+        let mut injected = false;
+        assert_eq!(
+            read_pbl_checked_presence(
+                |addr| {
+                    if addr == first_hdr && !injected {
+                        injected = true;
+                        return None;
+                    }
+                    im64.dword(addr)
+                },
+                &mut buf
+            ),
+            BlockFsPblRead::Failed
+        );
+        assert!(injected);
     }
 }

@@ -3685,6 +3685,13 @@ fn unload_gm206_acr_verified(
     legacy_fw: &Result<LoadedPack, firmware_pack::Error>,
     primary: u64,
 ) -> Result<(), i32> {
+    // WPR1 may already be unlocked (for example, the ACR load failed before locking it), so there
+    // is nothing to unload. A failed bounds read is not treated as unlocked and falls through.
+    if let Ok((start12, limit12)) = read_wpr1_bounds(guard) {
+        if start12 > limit12 {
+            return Ok(());
+        }
+    }
     unload_gm206_acr_locked(guard, pci, chip_id, legacy_fw, Some(primary))?;
     match read_wpr1_bounds(guard) {
         Ok((start12, limit12)) if start12 > limit12 => Ok(()),

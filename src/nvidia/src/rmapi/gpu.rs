@@ -4100,6 +4100,11 @@ impl GpuFacts {
         matches!(self.arch(), [0x110, 7, _])
     }
 
+    /// Whether this is a Maxwell GPU (`GM10x` `0x110` or `GM20x` `0x120`).
+    pub fn is_maxwell(&self) -> bool {
+        matches!(self.arch(), [0x110 | 0x120, _, _])
+    }
+
     /// The voltage part of the GPC PLL for [`crate::gpu::maxwell_clock::live_core_clocks_khz`].
     pub fn gpc_voltage_part(&self) -> crate::gpu::maxwell_clock::GpcVoltagePart {
         use crate::gpu::maxwell_clock::GpcVoltagePart;
@@ -21094,11 +21099,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             // 0x2080852f `_nv057639rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (776 B R580 / 844 B R620).
             ctrl_ext2::CMD_THERM_852F => {
+                let max_duty = if gpu.is_maxwell() {
+                    gpu.vbios_fan_max_duty_pct
+                } else {
+                    None
+                };
                 let done = crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu_and_max_duty(
                     gpu.live_fan_pwm_fxp16,
                     gpu.live_fan_cooler_identity,
                     gpu.live_fan_pmu_status,
-                    gpu.vbios_fan_max_duty_pct,
+                    max_duty,
                     params,
                 );
                 // Stock returns the status of its PMU query as it is (`_nv017936rm`).

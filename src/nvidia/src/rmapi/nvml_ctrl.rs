@@ -2921,7 +2921,12 @@ const fn scale_pwm_fxp16_by_max_duty(fxp16: u32, vbios_max_duty_pct: Option<u8>)
     match vbios_max_duty_pct {
         Some(pct) if pct > 0 && pct < 100 => {
             let max_fxp16 = pwm_ratio_to_level_fxp16(pct as u32, 100);
-            pwm_ratio_to_level_fxp16(fxp16, max_fxp16)
+            let scaled = pwm_ratio_to_level_fxp16(fxp16, max_fxp16);
+            if scaled > 0x1_0000 {
+                0x1_0000
+            } else {
+                scaled
+            }
         }
         _ => fxp16,
     }
@@ -18101,6 +18106,24 @@ pub(crate) mod tests {
             assert_eq!(get(&s100, 0x10), pwm_30);
             assert_eq!(get(&s100, 0x18), pwm_30);
         }
+        // Live PWM above vbios_max_duty_pct clamps to 0x1_0000 (100%) instead of overflowing.
+        let mut s_clamp = [0u8; 776];
+        put(&mut s_clamp, 4, 1);
+        assert_eq!(
+            fan_cooler_get_status_with_pmu_and_max_duty(
+                Some(0x1_0000),
+                None,
+                None,
+                Some(75),
+                &mut s_clamp
+            ),
+            status::OK
+        );
+        assert_eq!(get(&s_clamp, 0x10), 0x1_0000);
+        assert_eq!(get(&s_clamp, 0x18), 0x1_0000);
+        assert_eq!(scale_pwm_fxp16_by_max_duty(0x1_0000, Some(75)), 0x1_0000);
+        assert_eq!(scale_pwm_fxp16_by_max_duty(0x8000, Some(100)), 0x8000);
+        assert_eq!(scale_pwm_fxp16_by_max_duty(0x6000, Some(75)), 0x8000);
 
         for (rpm_curr, rpm_target, exp_curr, exp_target) in [
             (0, 0, 0, 0),

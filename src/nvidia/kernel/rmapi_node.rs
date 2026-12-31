@@ -7212,9 +7212,13 @@ unsafe fn finish_node_after_engine_retirement(
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     {
         if clear_maxwell_sci_hwmon {
+            // SAFETY: Caller holds `nv_rs_rmapi_node_lock` while retiring `gpu_id`; the C hwmon
+            // shim accepts any registered or unregistered `gpu_id` and clears the fan entry.
             unsafe { nv_rs_hwmon_update_fan(gpu_id, 0, 0, 0) };
         }
         if clear_maxwell_temp_limits {
+            // SAFETY: Caller holds `nv_rs_rmapi_node_lock` while retiring `gpu_id`; the C hwmon
+            // shim accepts any `gpu_id` and invalidates its cached thermal limits.
             unsafe { nv_rs_hwmon_invalidate_temp_limits(gpu_id) };
         }
     }
@@ -9502,10 +9506,14 @@ unsafe fn read_vbios_facts_with_pwr_topology(
             }
             facts.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-            facts.vbios_fan_max_duty_pct =
-                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(try_rd);
-            facts.maxwell_sci_fan_inverted =
-                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd);
+            if facts.is_maxwell() {
+                facts.vbios_fan_max_duty_pct =
+                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(
+                        try_rd,
+                    );
+                facts.maxwell_sci_fan_inverted =
+                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd);
+            }
             vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
             facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             if let Some(slot) = pwr_devices.as_deref_mut() {
@@ -9692,34 +9700,38 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                         nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd)
                     });
                     acpi_cache.clear_failed_page();
-                    let acpi_fan_max_duty =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_max_duty_pct(
-                            |addr| acpi_cache.read32(addr, acpi_fetch),
-                        );
-                    let acpi_fan_max_duty = if acpi_cache.take_read_failure() {
-                        None
-                    } else {
-                        acpi_fan_max_duty
-                    };
-                    facts.vbios_fan_max_duty_pct = acpi_fan_max_duty.or_else(|| {
-                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(
-                            try_rd,
-                        )
-                    });
-                    acpi_cache.clear_failed_page();
-                    let acpi_fan_inv =
-                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(|addr| {
-                            acpi_cache.try_read32(addr, acpi_fetch)
+                    if facts.is_maxwell() {
+                        let acpi_fan_max_duty =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_max_duty_pct(
+                                |addr| acpi_cache.read32(addr, acpi_fetch),
+                            );
+                        let acpi_fan_max_duty = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_fan_max_duty
+                        };
+                        facts.vbios_fan_max_duty_pct = acpi_fan_max_duty.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(
+                                try_rd,
+                            )
                         });
-                    let acpi_fan_inv = if acpi_cache.take_read_failure() {
-                        None
-                    } else {
-                        acpi_fan_inv
-                    };
-                    facts.maxwell_sci_fan_inverted = acpi_fan_inv.or_else(|| {
-                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd)
-                    });
-                    acpi_cache.clear_failed_page();
+                        acpi_cache.clear_failed_page();
+                        let acpi_fan_inv =
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(
+                                |addr| acpi_cache.try_read32(addr, acpi_fetch),
+                            );
+                        let acpi_fan_inv = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_fan_inv
+                        };
+                        facts.maxwell_sci_fan_inverted = acpi_fan_inv.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(
+                                try_rd,
+                            )
+                        });
+                        acpi_cache.clear_failed_page();
+                    }
                     if facts.vbios_volt3x_built == Some(false) {
                         facts.volt_legacy_block =
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_volt_legacy_block(
@@ -9891,12 +9903,14 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                 }
                 facts.vbios_fan_cooler_built =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-                facts.vbios_fan_max_duty_pct =
-                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(
-                        try_rd,
-                    );
-                facts.maxwell_sci_fan_inverted =
-                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd);
+                if facts.is_maxwell() {
+                    facts.vbios_fan_max_duty_pct =
+                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_max_duty_pct(
+                            try_rd,
+                        );
+                    facts.maxwell_sci_fan_inverted =
+                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd);
+                }
                 vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 if let Some(slot) = thermal_policy.as_deref_mut() {
@@ -21756,57 +21770,6 @@ pub struct MemoryReport {
 }
 const _: () = assert!(size_of::<MemoryReport>() == 136);
 
-#[cfg(not(nv_rs_edu_guest))]
-fn legacy_memory_report(
-    vram_total_bytes: u64,
-    video: Option<nv_rs_core::rmapi::memory::Extent>,
-    stats: Option<(u64, u64)>,
-) -> Option<MemoryReport> {
-    let video = video?;
-    if vram_total_bytes == 0 || video.base > video.last {
-        return None;
-    }
-    let heap_size = video.last.saturating_sub(video.base).saturating_add(1);
-    let (used, largest_free) = stats?;
-    Some(MemoryReport {
-        total: vram_total_bytes,
-        free: heap_size.saturating_sub(used),
-        largest_free,
-        move_max: 0,
-        stay: [0; nv_rs_core::rmapi::memory::Stay::COUNT + 1],
-        stay_known: false,
-    })
-}
-
-#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-#[test]
-fn legacy_memory_report_handles_reserved_fragmented_and_invalid() {
-    use nv_rs_core::rmapi::memory::Extent;
-    let total = 4 * 1024 * 1024 * 1024u64;
-    // Reserved VRAM shrinks video region; free/largest_free reflect fragmentation; stay_known is false.
-    let r = legacy_memory_report(
-        total,
-        Some(Extent {
-            base: 0x0400_0000,
-            last: total - 0x0000_0001,
-        }),
-        Some((0x0100_0000, 0x8000_0000)),
-    )
-    .expect("valid report");
-    assert_eq!(r.total, total);
-    assert_eq!(r.free, (total - 0x0400_0000) - 0x0100_0000);
-    assert_eq!(r.largest_free, 0x8000_0000);
-    assert_eq!(r.stay, [0; nv_rs_core::rmapi::memory::Stay::COUNT + 1]);
-    assert_eq!(r.move_max, 0);
-    assert!(!r.stay_known);
-
-    // Invalid extents, zero total, missing video, or missing stats return None.
-    assert!(legacy_memory_report(0, Some(Extent { base: 0, last: 1 }), Some((0, 1))).is_none());
-    assert!(legacy_memory_report(total, Some(Extent { base: 10, last: 5 }), Some((0, 0))).is_none());
-    assert!(legacy_memory_report(total, None, Some((0, 0))).is_none());
-    assert!(legacy_memory_report(total, Some(Extent { base: 0, last: 15 }), None).is_none());
-}
-
 /// Fills `out` for a reader in the process `pid`; false for a GPU without this report.
 ///
 /// # Safety
@@ -21819,26 +21782,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_memory_report(gpu_id: u32, pid: u32, out: *
             return false;
         };
         let Some(g) = crate::ga10x::get(gpu_id) else {
-            let Some(facts) = node.gpus.facts(gpu_id) else {
-                return false;
-            };
-            let video = facts.video.map(|v| nv_rs_core::rmapi::memory::Extent {
-                base: v.base,
-                last: v.last,
-            });
-            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let stats = video.and_then(|region| {
-                node.classes
-                    .memory
-                    .video_heap_stats_with_base_and_engine(engine, gpu_id, region)
-                    .ok()
-                    .map(|(used, largest_free, _)| (used, largest_free))
-            });
-            let Some(report) = legacy_memory_report(facts.vram_total_bytes, video, stats) else {
-                return false;
-            };
-            out.write(report);
-            return true;
+            return false;
         };
         let Ok(heap) = crate::gsp_route::heap_info(g, node, gpu_id, true) else {
             return false;

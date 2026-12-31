@@ -582,7 +582,7 @@ fn fb_block(
         raw_lock
     };
 
-    // stock divergence SD-310: host CPU must NOT clear HOST_PAUSE_1620/26F0 or
+    // stock divergence SD-3027: host CPU must NOT clear HOST_PAUSE_1620/26F0 or
     // assert PMU_OUTPUT_SET FB_PAUSE over PCIe because those registers pause
     // host/BAR completions when driven outside PMU Falcon microcode. At
     // adapter_start time SDDM is stopped and zero channels exist, so only the
@@ -1076,7 +1076,7 @@ fn capture_state_into(
             let restore_res = mask_wr(io, FBIO_SHADOW_SEL, 0xf0, old_65c);
             match (shadow_res, restore_res) {
                 (Ok(()), Ok(_)) => {}
-                (Ok(()), Err(rec_err)) => return Err(rec_err),
+                (Ok(()), Err(rec_err)) => return Err(MclkError::recovery_failed(rec_err, rec_err)),
                 (Err(cause), Ok(_)) => return Err(cause),
                 (Err(cause), Err(rec_err)) => {
                     return Err(MclkError::recovery_failed(cause, rec_err))
@@ -1356,7 +1356,7 @@ fn restore_p0_to_p8_while_fb_blocked(
     mask_wr(io, MCLK_SRC_SEL, 0x3, 0)?;
     mask_wr(io, MCLK_SRC_SEL, 0x10, 0)?;
 
-    mask_wr(io, DRAMPLL_CFG, 1, 0)?;
+    wr(io, DRAMPLL_CFG, saved.dram_cfg & !1)?;
     program_and_lock_refmpll(
         io,
         saved.mclk_ref_src,
@@ -1438,6 +1438,20 @@ fn restore_p0_to_p8_while_fb_blocked(
     mask_wr(io, FBIO_CFG4, 0x0100_0000, 0x0100_0000)?;
     wr(io, FBIO_CFG4, saved.r10f830)?;
     Ok(())
+}
+
+#[inline(never)]
+fn finish_restore_post_sr_recovery(
+    io: &mut impl RegisterIo,
+    p0: &SavedK2200Mclk,
+    arbiter_written: usize,
+    block: FbBlockGuard,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), (MclkError, bool)> {
+    recover_restore_post_sr_to_p0(io, p0, delay_us).map_err(|e| (e, false))?;
+    wr(io, FBPA_CFG0, p0.fbpa_cfg0).map_err(|e| (e, false))?;
+    restore_arb_regs(io, p0, arbiter_written).map_err(|e| (e, false))?;
+    fb_unblock(io, block, delay_us).map_err(|e| (e, true))
 }
 
 #[inline(never)]
@@ -1638,10 +1652,31 @@ pub fn boost_gm107_k2200_mclk(
         });
     }
 
+    if rd(io, REFMPLL_COEFF)? == 0 {
+        return Err(MclkError::InvalidTarget);
+    }
+
     let prior_lock = saved.disp_fb_lock;
-    capture_state_into(io, saved, true)?;
+    if let Err(err) = capture_state_into(io, saved, true) {
+        saved.disp_fb_lock = prior_lock;
+        if err.is_recovery_failed() {
+            saved.recovery_pending = true;
+            saved.unlock_retry_only = false;
+        }
+        return Err(err);
+    }
     saved.disp_fb_lock = prior_lock;
-    init_k2200_fbpa_tables(io, saved)?;
+    if saved.ref_coeff == 0 {
+        saved.captured = false;
+        return Err(MclkError::InvalidTarget);
+    }
+    if let Err(err) = init_k2200_fbpa_tables(io, saved) {
+        if err.is_recovery_failed() {
+            saved.recovery_pending = true;
+            saved.unlock_retry_only = false;
+        }
+        return Err(err);
+    }
     if let Err(cause) = mask_wr(io, FBIO_CFG1, 0x4000_0000, 0x4000_0000) {
         if let Err(rec_err) = restore_k2200_fbpa_tables(io, saved) {
             saved.recovery_pending = true;
@@ -1929,6 +1964,13 @@ pub fn restore_gm107_k2200_mclk(
     if !saved.captured || (saved.mclk_src_sel & 0xf) != 1 || saved.ref_coeff == 0 {
         return Err(MclkError::InvalidTarget);
     }
+    if saved.recovery_pending {
+        let disp_lock = rd(io, DISP_FB_LOCK)?;
+        return Err(MclkError::UnexpectedState {
+            offset: DISP_FB_LOCK,
+            value: disp_lock,
+        });
+    }
     let cur_src = rd(io, MCLK_SRC_SEL)?;
     if (cur_src & 0xf) != 2 {
         return Err(MclkError::UnexpectedState {
@@ -1981,13 +2023,20 @@ pub fn restore_gm107_k2200_mclk(
             saved.unlock_retry_only = false;
             return Err(cause);
         }
+        let mut unlock_only = false;
         let rec_res = (|| -> Result<(), MclkError> {
             if progress.post_sr_active {
-                recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)?;
-                wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
-                restore_arb_regs(io, &p0, progress.arbiter_written)?;
-                fb_unblock(io, block, &mut delay_us)?;
-                return Ok(());
+                return finish_restore_post_sr_recovery(
+                    io,
+                    &p0,
+                    progress.arbiter_written,
+                    block,
+                    &mut delay_us,
+                )
+                .map_err(|(e, only_unlock)| {
+                    unlock_only = only_unlock;
+                    e
+                });
             }
             if progress.in_self_refresh || progress.exit_sr_partial {
                 if progress.exit_sr_partial {
@@ -2027,33 +2076,20 @@ pub fn restore_gm107_k2200_mclk(
             Ok(())
         })();
         if let Err(rec_err) = rec_res {
-            saved.recovery_pending = true;
-            saved.unlock_retry_only = false;
+            saved.recovery_pending = !unlock_only;
+            saved.unlock_retry_only = unlock_only;
             return Err(MclkError::recovery_failed(cause, rec_err));
         }
         return Err(cause);
     }
 
     if let Err(unblock_err) = fb_unblock(io, block, &mut delay_us) {
-        if let Err(rec_err) = recover_restore_post_sr_to_p0(io, &p0, &mut delay_us) {
-            saved.recovery_pending = true;
-            saved.unlock_retry_only = false;
+        if let Err((rec_err, unlock_only)) =
+            finish_restore_post_sr_recovery(io, &p0, progress.arbiter_written, block, &mut delay_us)
+        {
+            saved.recovery_pending = !unlock_only;
+            saved.unlock_retry_only = unlock_only;
             return Err(MclkError::recovery_failed(unblock_err, rec_err));
-        }
-        if let Err(rec_err) = wr(io, FBPA_CFG0, p0.fbpa_cfg0) {
-            saved.recovery_pending = true;
-            saved.unlock_retry_only = false;
-            return Err(MclkError::recovery_failed(unblock_err, rec_err));
-        }
-        if let Err(rec_err) = restore_arb_regs(io, &p0, progress.arbiter_written) {
-            saved.recovery_pending = true;
-            saved.unlock_retry_only = false;
-            return Err(MclkError::recovery_failed(unblock_err, rec_err));
-        }
-        if let Err(retry_err) = fb_unblock(io, block, &mut delay_us) {
-            saved.recovery_pending = true;
-            saved.unlock_retry_only = false;
-            return Err(MclkError::recovery_failed(unblock_err, retry_err));
         }
         return Err(unblock_err);
     }
@@ -2066,20 +2102,22 @@ pub fn restore_gm107_k2200_mclk(
         Ok(())
     })();
     if let Err(cause) = finalize {
+        let mut unlock_only = false;
         let rec_res = (|| -> Result<(), MclkError> {
             let blk = fb_block(io, saved.disp_fb_lock, &mut delay_us)?;
             if tables_touched {
                 reapply_k2200_p0_fbpa_tables(io, p0.r10f65c & 0xf0)?;
             }
-            recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)?;
-            wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
-            restore_arb_regs(io, &p0, progress.arbiter_written)?;
-            fb_unblock(io, blk, &mut delay_us)?;
+            finish_restore_post_sr_recovery(io, &p0, progress.arbiter_written, blk, &mut delay_us)
+                .map_err(|(e, only_unlock)| {
+                    unlock_only = only_unlock;
+                    e
+                })?;
             Ok(())
         })();
         if let Err(rec_err) = rec_res {
-            saved.recovery_pending = true;
-            saved.unlock_retry_only = false;
+            saved.recovery_pending = !unlock_only;
+            saved.unlock_retry_only = unlock_only;
             return Err(MclkError::recovery_failed(cause, rec_err));
         }
         return Err(cause);
@@ -3692,5 +3730,191 @@ mod tests {
         );
         assert!(saved.recovery_pending);
         assert_eq!(wrap.inner.regs[&DISP_FB_LOCK], HELD_LOCK);
+    }
+
+    #[test]
+    fn boost_rejects_zero_ref_coeff_before_touching_hardware() {
+        let mut io = MockK2200::new_p8();
+        io.regs.insert(REFMPLL_COEFF, 0);
+        let mut saved = SavedK2200Mclk::EMPTY;
+        let err = boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, MclkError::InvalidTarget);
+        assert!(!saved.captured);
+        assert_eq!(io.writes, 0);
+    }
+
+    #[test]
+    fn capture_shadow_restore_failure_marks_recovery_pending_and_blocks_reboost() {
+        struct FailShadowRestore {
+            inner: MockK2200,
+            shadow_writes: usize,
+        }
+        impl RegisterIo for FailShadowRestore {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FBIO_SHADOW_SEL {
+                    self.shadow_writes += 1;
+                    if self.shadow_writes == 3 {
+                        return Err(status::GENERIC);
+                    }
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut wrap = FailShadowRestore {
+            inner: MockK2200::new_p8(),
+            shadow_writes: 0,
+        };
+        let mut saved = SavedK2200Mclk::EMPTY;
+        saved.unlock_retry_only = true;
+        let err = boost_gm107_k2200_mclk(
+            &mut wrap,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.is_recovery_failed());
+        assert!(saved.recovery_pending);
+        assert!(!saved.unlock_retry_only);
+
+        let writes_before = wrap.inner.writes;
+        let retry = boost_gm107_k2200_mclk(
+            &mut wrap.inner,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(
+            retry,
+            MclkError::UnexpectedState {
+                offset: DISP_FB_LOCK,
+                ..
+            }
+        ));
+        assert_eq!(wrap.inner.writes, writes_before);
+    }
+
+    #[test]
+    fn init_fbpa_tables_recovery_failure_marks_recovery_pending_and_blocks_reboost() {
+        struct FailTableInitAndRollback {
+            inner: MockK2200,
+            f584_writes: usize,
+        }
+        impl RegisterIo for FailTableInitAndRollback {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == 0x10_f584 {
+                    self.f584_writes += 1;
+                    return Err(status::GENERIC);
+                }
+                if offset == 0x11_e67c && self.f584_writes > 0 {
+                    return Err(status::GENERIC);
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut wrap = FailTableInitAndRollback {
+            inner: MockK2200::new_p8(),
+            f584_writes: 0,
+        };
+        let mut saved = SavedK2200Mclk::EMPTY;
+        saved.unlock_retry_only = true;
+        let err = boost_gm107_k2200_mclk(
+            &mut wrap,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.is_recovery_failed());
+        assert!(saved.recovery_pending);
+        assert!(!saved.unlock_retry_only);
+        let saved_ref = saved.ref_coeff;
+
+        wrap.inner.regs.insert(REFMPLL_COEFF, saved_ref ^ 0x100);
+        let writes_before = wrap.inner.writes;
+        let retry = boost_gm107_k2200_mclk(
+            &mut wrap.inner,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(
+            retry,
+            MclkError::UnexpectedState {
+                offset: DISP_FB_LOCK,
+                ..
+            }
+        ));
+        assert_eq!(saved.ref_coeff, saved_ref);
+        assert_eq!(wrap.inner.writes, writes_before);
+    }
+
+    #[test]
+    fn restore_rejects_recovery_pending_without_recapture_or_writes() {
+        let mut io = MockK2200::new_p8();
+        let mut saved = SavedK2200Mclk::EMPTY;
+        boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .expect("boost");
+        saved.recovery_pending = true;
+        let writes_before = io.writes;
+        let err = restore_gm107_k2200_mclk(&mut io, &mut saved, |_| {}).unwrap_err();
+        assert!(matches!(
+            err,
+            MclkError::UnexpectedState {
+                offset: DISP_FB_LOCK,
+                ..
+            }
+        ));
+        assert_eq!(io.writes, writes_before);
+    }
+
+    #[test]
+    fn restore_restores_full_captured_drampll_cfg_clearing_bit31() {
+        let mut io = MockK2200::new_p8();
+        io.regs.insert(DRAMPLL_CFG, 0x1801_0000);
+        let mut saved = SavedK2200Mclk::EMPTY;
+        boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .expect("boost");
+        assert_eq!(io.regs[&DRAMPLL_CFG] & 0x8000_0000, 0x8000_0000);
+        restore_gm107_k2200_mclk(&mut io, &mut saved, |_| {}).expect("restore");
+        assert_eq!(io.regs[&DRAMPLL_CFG], 0x1801_0000);
     }
 }

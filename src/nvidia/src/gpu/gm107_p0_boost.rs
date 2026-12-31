@@ -753,7 +753,9 @@ pub fn boost_gm107_k2200_p0(
     let preflight = (|| -> Result<SavedK2200Clock, ClockError> {
         check(io, BOOT0, 0xfff0_0000, 0x1170_0000)?;
         let entry_coeff = read(io, GPC_COEFF)?;
-        if (entry_coeff & 0xff) != 8 || ((entry_coeff >> 16) & 0x3f) != 2 {
+        // Validate the entire latched GPC_COEFF (M == 8, P == 2, qualified idle N, zero upper bits)
+        // before enabling P = 1 during boost_gm107_k2200_p0, matching boost_gm107_p0.
+        if !QUALIFIED_ENTRY_COEFF.contains(&entry_coeff) {
             return Err(ClockError::Readback {
                 offset: GPC_COEFF,
                 value: entry_coeff,

@@ -1109,16 +1109,29 @@ fn k2200_preflight_fails_closed_on_bus_error_or_unexpected_baseline() {
     restore_gm107_k2200_p0(&mut io, saved, |_| {}).expect("0x55 restore");
     assert_eq!(io.regs[&PWM_DUTY], K2200ClockPoint::STOCK_P0.pwm_duty);
 
-    let mut io = Io::default();
-    io.regs.insert(GPC_COEFF, 0x0003_1208); // P != 2
-    assert!(matches!(
-        boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}),
-        Err(K2200BoostError::Preflight(ClockError::Readback {
-            offset: GPC_COEFF,
-            ..
-        }))
-    ));
-    assert_eq!(io.write_count, 0);
+    for bad_coeff in [
+        0x0003_1208u32, // P != 2
+        0x0002_ff08,    // out-of-range latched N
+        0x0002_2c08,    // re-entry target N (44)
+        0x0102_1208,    // non-zero reserved upper bits
+    ] {
+        let mut io = Io::default();
+        io.regs.insert(GPC_COEFF, bad_coeff);
+        assert!(
+            matches!(
+                boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}),
+                Err(K2200BoostError::Preflight(ClockError::Readback {
+                    offset: GPC_COEFF,
+                    ..
+                }))
+            ),
+            "expected preflight rejection for GPC_COEFF={bad_coeff:#x}"
+        );
+        assert_eq!(
+            io.write_count, 0,
+            "unexpected writes for GPC_COEFF={bad_coeff:#x}"
+        );
+    }
 }
 
 #[test]

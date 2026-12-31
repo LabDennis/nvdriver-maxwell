@@ -122,6 +122,9 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
     0x2_2408, // NVENC strap bits (`_nv031120rm` Pascal / `_nv031121rm` GV100)
 ];
 
+/// The FBPA ECC control register's index in [`ATTACH_REGISTERS`]. GP102 substitutes
+/// `0x9a_0470` (`GpuFacts::ecc_control_register`, `_nv044321rm`).
+pub const ATTACH_ECC_CONTROL: usize = 22;
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
@@ -1398,9 +1401,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(offset) = status_offset(escape, top.len()) else {
             return true;
         };
-        word(top, offset) == 0
-            || server::control_info(word(top, 8))
-                .is_some_and(|method| method.flags & server::RMCTRL_COPYOUT_ON_ERROR != 0)
+        word(top, offset) == 0 || server::control_copies_out_on_error(word(top, 8))
     }
 
     /// Stock 580.178.04 TU102 and AD102 return the cleared GET_CAPS header despite
@@ -1830,6 +1831,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // The legacy shares of a channel group, by its GPU. Read here: `rollback` holds the engine.
+        let group = self.classes.channels.group(src_client, src_handle);
+        let shares =
+            channel::legacy_share_count(group.map_or(0, |group| engine.max_subcontexts(group.gpu)));
         let obj = match self.server.commit_dup(validated, &mut dst_handle) {
             Ok(obj) => obj,
             Err(st) => return st,
@@ -1896,7 +1901,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return st;
         }
         if src_entry.kind == Kind::ChannelGroup {
-            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device);
+            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device, shares);
             if st != status::OK {
                 rollback(self);
                 return st;
@@ -1911,7 +1916,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`): `copy` refers to the same group, with its own
-    /// internal children. After a failure the caller frees `copy`, and with it what is made here.
+    /// internal children. After a failure the caller frees `copy`, and with it what is made here. `shares`: how many
+    /// legacy shares a handle has on the group's chip.
     #[inline(never)]
     fn copy_channel_group(
         &mut self,
@@ -1919,6 +1925,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         copy: &server::ObjectRef,
         same_device: bool,
+        shares: usize,
     ) -> NvStatus {
         let Some(source) = self.classes.channels.group(client, handle) else {
             return status::INVALID_STATE;
@@ -1928,8 +1935,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::NOT_SUPPORTED;
         }
         // Stock copies the two legacy shares too, and one that the client freed is not there. So no copy
-        // makes its own shares with an id that a share of the client took.
-        if source.legacy_shares.is_some_and(|own| own.contains(&0)) {
+        // makes its own shares with an id that a share of the client took. An ASYNC share that the chip does not have
+        // is not missing: "Some chips won't have an ASYNC kctxshare" (kernel_channel_group_api.c, 580.178.04).
+        let mut own = source.legacy_shares.into_iter().flatten().take(shares);
+        if own.any(|share| share == 0) {
             return status::OBJECT_NOT_FOUND;
         }
         let mut children = [0; 2];
@@ -7825,6 +7834,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             crate::gpu::thermal_power::temperature_register(
                 crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0),
             )
+        } else if index == ATTACH_ECC_CONTROL {
+            facts.ecc_control_register()
         } else {
             register
         })
@@ -8917,7 +8928,7 @@ mod version_negotiation_tests {
         // A 610.43.03 libcuda maps libcuda.so.610.43.03; it never sends 0xd2 and opens
         // /dev/nvidia-uvm before (or without) its 0x101 probe, so both the probe hint and the UVM
         // file open must read 610 from the mapped file name, under the same auto/permissive gate.
-        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut node = boxed_node();
         node.configure_version_for_test(false, true, b"580.178.04");
         assert_eq!(node.caller_lib_version_major(b"610.43.03"), Some(610));
         assert_eq!(node.caller_lib_version_major(b"610"), Some(610));
@@ -8941,7 +8952,7 @@ mod version_negotiation_tests {
         node.close(0x9701);
 
         // Pinned driver_version and strict_version_check=1 ignore the caller release.
-        let mut pinned: ControlNode<0, 0> = ControlNode::new();
+        let mut pinned = boxed_node();
         pinned.configure_version_for_test(false, false, b"580.178.04");
         assert_eq!(pinned.caller_lib_version_major(b"610.43.03"), None);
         assert_eq!(
@@ -8949,7 +8960,7 @@ mod version_negotiation_tests {
             0
         );
         assert_eq!(pinned.negotiated_major(0x9702), Some(580));
-        let mut strict: ControlNode<0, 0> = ControlNode::new();
+        let mut strict = boxed_node();
         strict.configure_version_for_test(true, true, b"580.178.04");
         assert_eq!(strict.caller_lib_version_major(b"610.43.03"), None);
         assert_eq!(

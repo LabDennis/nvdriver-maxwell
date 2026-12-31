@@ -1435,6 +1435,28 @@ pub extern "C" fn nv_rs_rmapi_hwmon_registered(gpu_id: u32) {
         {
             publish_pascal_hwmon_thermal_limits(gpu_id, max_mc, crit_mc);
         }
+        if let Some((temp_max_c, temp_crit_c)) = (*node_ptr)
+            .gpus
+            .facts(gpu_id)
+            .filter(|f| f.maxwell_hwmon_temp_limits_owned)
+            .and_then(|f| f.maxwell_thermal_limits.as_ref())
+            .map(|limits| {
+                (
+                    limits.slowdown_temp_c().unwrap_or(0),
+                    limits.shutdown_temp_c().unwrap_or(0),
+                )
+            })
+            .filter(|&(max_c, crit_c)| max_c != 0 || crit_c != 0)
+        {
+            #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+            nv_rs_hwmon_set_limits(gpu_id, 0, temp_max_c, temp_crit_c);
+            #[cfg(test)]
+            publish_pascal_hwmon_thermal_limits(
+                gpu_id,
+                temp_max_c.saturating_mul(1000) as i32,
+                temp_crit_c.saturating_mul(1000) as i32,
+            );
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     let _ = gpu_id;
@@ -10795,6 +10817,39 @@ fn pascal_hwmon_thermal_limits_publish_only_limit_bits() {
         (*node).gpus.facts_mut(gpu_id).unwrap().pascal_hwmon_limits = None;
         TEST_HWMON_SAMPLE.with(|last| *last.borrow_mut() = None);
         nv_rs_rmapi_hwmon_registered(gpu_id);
+        TEST_HWMON_SAMPLE.with(|last| assert!(last.borrow().is_none()));
+
+        // Maxwell limits replay on hwmon registration only when owned, preserving power1_cap (0).
+        let mx_gpu = add_test_gpu(node, 2, 0x13ba, 0x1170_00a2);
+        let mx_limits = nv_rs_core::rmapi::maxwell_therm::MaxwellThermalLimits::read(
+            0x110,
+            |off| match off {
+                0x0002_0798 => Some(0x0000_0028), // enable event 3 (shutdown) and event 5 (slowdown)
+                0x0002_070c => Some(95),          // event 3: 95 C
+                0x0002_0714 => Some(91),          // event 5: 91 C
+                _ => None,
+            },
+        );
+        {
+            let facts = (*node).gpus.facts_mut(mx_gpu).unwrap();
+            facts.maxwell_thermal_limits = mx_limits;
+            facts.maxwell_hwmon_temp_limits_owned = true;
+        }
+        TEST_HWMON_SAMPLE.with(|last| *last.borrow_mut() = None);
+        nv_rs_rmapi_hwmon_registered(mx_gpu);
+        TEST_HWMON_SAMPLE.with(|last| {
+            let sample = last.borrow().clone().expect("replayed Maxwell sample");
+            assert_eq!(sample.valid_mask, VALID_TEMP_MAX | VALID_TEMP_CRIT);
+            assert_eq!(sample.temp_max_mc, 91_000);
+            assert_eq!(sample.temp_crit_mc, 95_000);
+        });
+        (*node)
+            .gpus
+            .facts_mut(mx_gpu)
+            .unwrap()
+            .maxwell_hwmon_temp_limits_owned = false;
+        TEST_HWMON_SAMPLE.with(|last| *last.borrow_mut() = None);
+        nv_rs_rmapi_hwmon_registered(mx_gpu);
         TEST_HWMON_SAMPLE.with(|last| assert!(last.borrow().is_none()));
 
         (*node).gpus.facts_mut(gpu_id).unwrap().pascal_hwmon_limits = Some((93_000, 96_000));

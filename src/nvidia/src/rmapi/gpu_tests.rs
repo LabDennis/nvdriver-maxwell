@@ -1127,6 +1127,11 @@ fn device_default_va_caps_with_pte_retry() {
     // Both 192-byte replies are identical in the stock GV100 instruction oracle.
     let expected = (0, ordinary);
     assert_eq!(caps(&mut node, client, client, 0x4, 0), expected);
+    // GLX/Vulkan pass flags=0x100c with vaSpaceSize = 1 << va_bits (1 << 49 on GV100);
+    // stock 580.178.04 `_nv022268rm` yields the identical 192-byte VA caps reply.
+    assert_eq!(caps(&mut node, client, client, 0x1000, 0), expected);
+    assert_eq!(caps(&mut node, client, client, 0x100c, 1 << 49), expected);
+    assert_eq!(caps(&mut node, client, client, 0x000c, 1 << 49), expected);
     let second = root(&mut node, &who);
     assert_eq!(caps(&mut node, second, client, 0x4, 0), expected);
     assert_eq!(
@@ -1138,13 +1143,17 @@ fn device_default_va_caps_with_pte_retry() {
         caps(&mut node, client, 0, 0x4, 0).0,
         status::NOT_SUPPORTED.0
     );
-    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    // A requested 128 KiB page size or a non-default VA size needs its own geometry.
     assert_eq!(
         caps(&mut node, client, client, 0x404, 0).0,
         status::NOT_SUPPORTED.0
     );
     assert_eq!(
         caps(&mut node, client, client, 0x0c, 1 << 32).0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        caps(&mut node, client, client, 0x100c, 1 << 40).0,
         status::NOT_SUPPORTED.0
     );
     let mut invalid_size = [0; 56];
@@ -1154,6 +1163,47 @@ fn device_default_va_caps_with_pte_retry() {
         alloc(&mut node, &who, client, CLASS_DEVICE, &invalid_size).0,
         status::INVALID_ARGUMENT.0
     );
+}
+
+#[test]
+fn device_default_va_caps_gm206_explicit_chip_va_size() {
+    let mut node = Box::new(Node::new());
+    let mut gm206 = v100(0);
+    gm206.card.pci_info.device_id = 0x1436;
+    gm206.facts = Some(GpuFacts::new(0x1260_00a1, 0x1436_10de, 0x8275_103c, 0xa1));
+    node.gpus.add(gm206).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let caps = |node: &mut Node, flags: u32, va_size: u64| {
+        let mut device_params = [0; 56];
+        device_params[4..8].copy_from_slice(&client.to_le_bytes());
+        device_params[16..20].copy_from_slice(&flags.to_le_bytes());
+        device_params[24..32].copy_from_slice(&va_size.to_le_bytes());
+        let (st, device) =
+            alloc_for_client(node, &who, client, client, CLASS_DEVICE, &device_params);
+        assert_eq!(st, 0);
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut buf = std::vec![0; super::vaspace::VA_CAPS_BYTES];
+        let (rc, reply) = escape_call(node, &call, &request, &mut buf);
+        assert_eq!(rc, 0);
+        (word(&reply, 28), buf)
+    };
+    let (rc, plain) = caps(&mut node, 0, 0);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&plain, 0), 40);
+    assert_eq!(caps(&mut node, 0x100c, 1 << 40), (0, plain));
+    assert_eq!(caps(&mut node, 0x100c, 1 << 49).0, status::NOT_SUPPORTED.0);
 }
 
 #[test]
@@ -23508,6 +23558,10 @@ mod pr10_tests {
         fail_page_tables: bool,
         page_table_reserves: Vec<(u64, u64)>,
         fail_dma_at: Option<u64>,
+        /// The batches from this page on fail.
+        batches_until: u64,
+        /// First page and number of pages (0: a single call) of each lookup.
+        lookups: Vec<(u64, usize)>,
         needs_sync: bool,
         l2_stuck: bool,
         dma_cleanup_log: Option<DmaCleanupLog>,
@@ -23538,10 +23592,31 @@ mod pr10_tests {
 
     impl OsMemory for TestOs {
         fn page_dma(&mut self, _: u32, _: OsToken, index: u64) -> Result<u64, nv_rs_abi::NvStatus> {
+            self.lookups.push((index, 0));
             if self.fail_dma_at == Some(index) || !self.gtt {
                 return Err(status::NOT_SUPPORTED);
             }
             Ok(0x1_0000_0000 + index * 8192)
+        }
+
+        fn page_dma_batch(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            first: u64,
+            out: &mut [u64],
+        ) -> Result<(), nv_rs_abi::NvStatus> {
+            self.lookups.push((first, out.len()));
+            if first >= self.batches_until {
+                out.fill(0xbad);
+                return Err(status::NO_MEMORY);
+            }
+            let calls = self.lookups.len();
+            for (page, dma) in (first..).zip(out) {
+                *dma = self.page_dma(gpu, pages, page)?;
+            }
+            self.lookups.truncate(calls);
+            Ok(())
         }
 
         fn gtt_coherent(&self, _: u32, _: OsToken) -> bool {
@@ -27304,6 +27379,42 @@ mod pr10_tests {
         let result = memory::MovePages::<crate::rmapi::slab::HostAlloc>::get(&mut os, 7, 32 * 4096);
         assert_eq!(result.err(), Some(status::NOT_SUPPORTED));
         assert_eq!(os.freed_pages, [0x1000_0001]);
+    }
+
+    /// The addresses are looked up in parts of 4096 pages, the first page of each alone before its batch: each page gets
+    /// its own, in order, also where a batch fails.
+    #[test]
+    fn a_move_looks_up_every_page() {
+        let pages = 2 * 4096 + 3;
+        for batches_until in [0, 4096, u64::MAX] {
+            let mut os = TestOs {
+                gtt: true,
+                batches_until,
+                ..Default::default()
+            };
+            let get = |os: &mut TestOs| {
+                memory::System::migration_dma::<crate::rmapi::slab::HostAlloc>(
+                    os,
+                    7,
+                    1,
+                    pages * 4096,
+                )
+            };
+            let dma = get(&mut os).unwrap();
+            assert!(dma
+                .iter()
+                .copied()
+                .eq((0..pages).map(|i| 0x1_0000_0000 + i * 8192)));
+            if batches_until == u64::MAX {
+                let parts = [(0, 4096), (4096, 4096), (8192, 3)];
+                let calls = parts.map(|(first, count)| [(first, 0), (first, count)]);
+                assert_eq!(os.lookups, calls.as_flattened());
+            }
+            for failing in [4096, 8192, pages - 1] {
+                os.fail_dma_at = Some(failing);
+                assert_eq!(get(&mut os).err(), Some(status::NOT_SUPPORTED));
+            }
+        }
     }
 
     #[test]
@@ -40997,6 +41108,54 @@ fn pcie_gen_info_follows_stocks_strap_words() {
     assert_eq!(lnk(gm107, 0x1001, 1, 0x0012_0032), before);
     assert_eq!(lnk(ArchFamily::Turing, 0x1001, 0, 0x0012_0032), before);
     assert_eq!(PcieGenRegs::read_with(Some(gm107), |_| None), None);
+
+    // Index 0x14 (PCIE_GEN2_INFO, queried by Xorg nvidia_drv.so) shares _nv017456rm with 0x2d.
+    sub.facts().pcie_link_caps = Some(LinkCaps {
+        gpu: 0x0045_3d03,
+        gpu_ctrl_status: 0x1042 << 16,
+        irq: 137,
+        gen_regs: PcieGenRegs::read_with(Some(gm107), |off| match off {
+            0x8_8610 => Some(0x1001),
+            0x2_1250 => Some(0),
+            0x8_c1c0 => Some(0x0012_0032),
+            _ => None,
+        }),
+        ..LinkCaps::default()
+    });
+    let mut v2 = std::vec![0u8; 420];
+    v2[0..4].copy_from_slice(&3u32.to_le_bytes());
+    v2[4..8].copy_from_slice(&0x03u32.to_le_bytes());
+    v2[12..16].copy_from_slice(&0x14u32.to_le_bytes());
+    v2[20..24].copy_from_slice(&0x01u32.to_le_bytes());
+    let call = Call {
+        caller: sub.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut engine = super::channel_tests::RecordingEngine::default();
+    engine.irq = Some(137);
+    let st = capability_control(
+        &mut sub.node,
+        &mut engine,
+        &call,
+        [sub.client, sub.subdevice],
+        CMD_BUS_INFO_V2,
+        &mut v2,
+        &mut [],
+    );
+    assert_eq!(st, 0);
+    assert_eq!(word(&v2, 8), 0x0045_3d03);
+    assert_eq!(word(&v2, 16), 0x0021_1000);
+    assert_eq!(word(&v2, 24), 137);
+    // Fallback without link_caps also answers 0x14 identically to 0x2d.
+    sub.facts().pcie_link_caps = None;
+    let mut fb = std::vec![0u8; 420];
+    fb[0..4].copy_from_slice(&2u32.to_le_bytes());
+    fb[4..8].copy_from_slice(&0x14u32.to_le_bytes());
+    fb[12..16].copy_from_slice(&0x2du32.to_le_bytes());
+    assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut fb), 0);
+    assert_eq!(word(&fb, 8), 0x0022_2000);
+    assert_eq!(word(&fb, 16), 0x0022_2000);
 }
 
 /// `0x20809004` (`CMD_CLK_GET_INFO_V2`) writes the domain frequency to actualFreq (+0x08),
@@ -41168,6 +41327,75 @@ fn gm107_shows_the_clocks_that_stock_shows() {
     (bad[0], bad[5]) = (1, 0x80);
     let refused = sub.control(CMD_PERF_GET_UTILIZATION_V2, &mut bad);
     assert_eq!(refused, status::INVALID_ARGUMENT.0);
+}
+
+/// The clock rate and the memory clock rate in kHz as libcuda 580.178.04 reads them (`0x471de0`, `0x477400`), or
+/// `None` where it gives `CUDA_ERROR_NOT_FOUND`: a domain that `0x20809064` names has to be in the mask of
+/// `0x20809001`.
+fn cuda_clock_rates(sub: &mut Gp100Subdevice) -> Option<[u32; 2]> {
+    let mut ask = |cmd: u32, size: usize, request: &[(usize, u32)]| {
+        let mut params = std::vec![0u8; size];
+        for &(at, value) in request {
+            params[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(sub.control(cmd, &mut params), 0, "{cmd:#x}");
+        params
+    };
+    let public = ask(CMD_CLK_GET_PUBLIC_DOMAINS, 8, &[]);
+    assert_eq!(word(&public, 4) & 5, 5);
+    let info = ask(
+        CMD_CLK_GET_PUBLIC_DOMAIN_INFO,
+        520,
+        &[(4, 2), (8, 1), (24, 4)],
+    );
+    let [graphics, memory] = [8, 24].map(|at| (word(&info, at + 4), word(&info, at + 12)));
+    let all = word(&ask(CMD_CLK_GET_DOMAINS, 8, &[]), 0);
+    if all & graphics.0 == 0 || all & memory.0 == 0 {
+        return None;
+    }
+    let caps = ask(CMD_PERF_GET_CAPS, 4, &[]);
+    let state = if caps[2] != 0 { 0x200 } else { 0x400 };
+    let clocks = ask(
+        CMD_PERF_GET_VIRTUAL_PSTATE_INFO,
+        532,
+        &[(0, state), (16, 2), (20, graphics.0), (36, memory.0)],
+    );
+    Some([(28, graphics.1), (44, memory.1)].map(|(at, percent)| word(&clocks, at) * percent / 100))
+}
+
+/// The clock rates that CUDA gave with stock on a GTX 750 Ti [O].
+#[test]
+fn cuda_finds_the_clock_rates_of_a_gm107() {
+    let mut sub = gtx_750_ti_with_clock_tables();
+    assert_eq!(cuda_clock_rates(&mut sub), Some([1_084_500, 2_700_000]));
+    // The masks of a Tesla M10 [O].
+    let masks = [0u8, 1].map(|kind| {
+        let mut params = std::vec![0, 0, 0, 0, kind, 0, 0, 0];
+        assert_eq!(sub.control(CMD_CLK_GET_DOMAINS, &mut params), 0);
+        word(&params, 0)
+    });
+    assert_eq!(masks, [0xd_d030, 0x9_d010]);
+}
+
+/// On each chip libcuda finds the domains that `0x20809064` names in the mask of `0x20809001`.
+#[test]
+fn cuda_finds_the_clock_domains_of_each_chip() {
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de), // GM107 without clock tables
+        (0x1180_00a2, 0x1340_10de), // GM108
+        (0x1200_00a1, 0x17c8_10de), // GM200
+        (0x1240_00a1, 0x13c2_10de), // GM204
+        (0x1300_00a1, 0x15f8_10de), // GP100
+        (0x1320_00a1, 0x1b06_10de), // GP102
+        (0x1320_00a1, 0x1b38_10de), // GP102, Tesla P40
+        (0x1340_00a1, 0x1b81_10de), // GP104
+        (0x1340_00a1, 0x1bb3_10de), // GP104, Tesla P4
+        (0x1400_00a1, 0x1db5_10de), // GV100
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let rates = cuda_clock_rates(&mut sub);
+        assert!(rates.is_some_and(|[clock, _]| clock != 0), "{pci:#x}");
+    }
 }
 
 /// A GM107 whose clock tables were not all read, and each other chip, keeps the older form in all of
@@ -41869,7 +42097,7 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     p4.facts().vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
         base_gpc_khz: 885_500,
         boost_gpc_khz: 1_113_500,
-        cuda_max_gpc_khz: 1_113_500,
+        cuda_max_gpc_khz: 1_531_000,
         p0_gpc_max_khz: 1_531_000,
         p0_mclk_khz: 3_003_000,
     });
@@ -41891,8 +42119,8 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     assert_eq!(p4.control(CMD_PERF_VPSTATES_GET_INFO, &mut vp_info), 0);
     assert_eq!(half(&vp_info, 0x4c + 6), 885);
     assert_eq!(half(&vp_info, 0x4c + 6 + 16), 3003);
-    assert_eq!(half(&vp_info, 0x154 + 6), 1113);
-    assert_eq!(half(&vp_info, 0x364 + 6), 1531);
+    assert_eq!(half(&vp_info, 0x154 + 6), 1531);
+    assert_eq!(half(&vp_info, 0x364 + 6), 1113);
 
     let mut vp_ctrl = std::vec![0u8; 34720];
     assert_eq!(p4.control(CMD_PERF_VPSTATES_GET_CONTROL, &mut vp_ctrl), 0);
@@ -41900,6 +42128,37 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     assert_eq!(half(&vp_ctrl, 0x28 + 6 + 8), 3003);
     assert_eq!(half(&vp_ctrl, 0xb0 + 6), 1113);
     assert_eq!(half(&vp_ctrl, 0x1c0 + 6), 1531);
+
+    // Quadro P4000 (GP104): entry 1 (`0x3f = 1`) carries `cuda_max` (1708 MHz), entry 3 turbo (1480 MHz).
+    let mut p4000 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb1_10de);
+    p4000.facts().vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_202_000,
+        boost_gpc_khz: 1_480_000,
+        cuda_max_gpc_khz: 1_708_500,
+        p0_gpc_max_khz: 1_759_000,
+        p0_mclk_khz: 3_802_000,
+    });
+    p4000.facts().vbios_no_customer_boost = false;
+    let mut p4k_info = std::vec![0u8; 67396];
+    assert_eq!(p4000.control(CMD_PERF_VPSTATES_GET_INFO, &mut p4k_info), 0);
+    assert_eq!(p4k_info[0x3f], 1);
+    assert_eq!(half(&p4k_info, 0x154 + 6), 1708);
+    assert_eq!(half(&p4k_info, 0x364 + 6), 1480);
+
+    // GT 1030 (GP108): no customer boost clears byte 0x3f to 0xff while keeping turbo in entry 3.
+    let mut gt1030 = Gp100Subdevice::with_chip(0x1380_00a1, 0x1d01_10de);
+    gt1030.facts().vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_151_500,
+        boost_gpc_khz: 1_430_000,
+        cuda_max_gpc_khz: 0,
+        p0_gpc_max_khz: 1_911_500,
+        p0_mclk_khz: 1_050_000,
+    });
+    gt1030.facts().vbios_no_customer_boost = true;
+    let mut gt_info = std::vec![0u8; 67396];
+    assert_eq!(gt1030.control(CMD_PERF_VPSTATES_GET_INFO, &mut gt_info), 0);
+    assert_eq!(gt_info[0x3f], 0xff);
+    assert_eq!(half(&gt_info, 0x364 + 6), 1430);
 }
 
 #[test]
@@ -44900,6 +45159,219 @@ fn tesla_p4_and_p40_vfe_vars_control_from_vbios() {
     let mut bad = rom.clone();
     bad[VFE_OFF + 7 + 2 * 25] = 0x0d;
     cleared(&tesla_tables(&bad));
+}
+
+#[test]
+fn tesla_p4_and_p40_vfe_equs_info_from_vbios() {
+    use crate::rmapi::ctrl_ext2::CMD_PERF_A0B5;
+    use crate::rmapi::nvml_ctrl::{
+        perf_vfe_equs_info_tesla, read_prom_vbios_tesla_clocks, VbiosTeslaClocks,
+    };
+    const VFE_OFF: usize = 0x2000;
+    let put_vfe_equs = |rom: &mut Vec<u8>, hdr: &[u8], equs: &[&[u8]]| {
+        let hsz = usize::from(hdr[1]);
+        let ves = usize::from(hdr[2]);
+        let vcnt = usize::from(hdr[3]);
+        let esz = usize::from(hdr[4]);
+        let vars_end = VFE_OFF + hsz + vcnt * ves;
+        let need = vars_end + equs.len() * esz;
+        rom.resize(rom.len().max((need + 3) & !3), 0);
+        crate::le::idx::put_u32(rom, TeslaRom::PERF_TOKEN + 0x20, VFE_OFF as u32);
+        rom[VFE_OFF..VFE_OFF + hdr.len()].copy_from_slice(hdr);
+        for v in 0..vcnt {
+            rom[VFE_OFF + hsz + v * ves] = 1; // valid VFE_VAR kind=1 so `vfe_vars_read` succeeds
+        }
+        for (i, e) in equs.iter().enumerate() {
+            let at = vars_end + i * esz;
+            rom[at..at + e.len()].copy_from_slice(e);
+        }
+        vars_end
+    };
+    let u16_at = |b: &[u8], off: usize| u16::from_le_bytes(b[off..off + 2].try_into().unwrap());
+    let mut buf = std::vec![0x77u8; 0x7108];
+    let mut no_vfe = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    assert!(no_vfe.control(CMD_PERF_A0B5, &mut buf) == status::INVALID_STATE.0);
+    assert!(buf.iter().all(|&b| b == 0x77));
+    assert!(
+        perf_vfe_equs_info_tesla(&VbiosTeslaClocks::EMPTY, &mut buf) == status::NOT_SUPPORTED
+            && buf.iter().all(|&b| b == 0x77)
+    );
+    // Representative Tesla P4 VFE 3.0 equation rows after 2 VFE var rows (`vcnt = 2`, `ves = 25`):
+    // kind 1 (QUADRATIC -> rm_type 3), kind 2 (MINMAX -> 2), kind 3 (COMPARE -> 1),
+    // kind 6 (SCALAR -> 4), plus skipped 0/4/5.
+    let mut rows = [[0u8; 24]; 7];
+    rows[0][0] = 1;
+    rows[0][1] = 2;
+    rows[0][2] = 0xff;
+    rows[0][23] = 0x06;
+    rows[1][0] = 2;
+    rows[1][1] = 0xff;
+    rows[1][2] = 4;
+    rows[1][11..15].copy_from_slice(&0x0000_0500u32.to_le_bytes());
+    rows[1][23] = 0x01;
+    rows[2][0] = 3;
+    rows[2][1] = 0;
+    rows[2][2] = 0xff;
+    rows[2][15..19].copy_from_slice(&0x0002_0601u32.to_le_bytes());
+    rows[2][23] = 0x00;
+    rows[3][0] = 4;
+    rows[3][23] = 0x02;
+    rows[4][0] = 5;
+    rows[4][23] = 0x03;
+    rows[5][0] = 0;
+    rows[5][23] = 0x00;
+    rows[6][0] = 6;
+    rows[6][1] = 1;
+    rows[6][2] = 0xff;
+    rows[6][11..15].copy_from_slice(&0x0000_0002u32.to_le_bytes());
+    rows[6][23] = 0x09;
+    let mut rom = P4_ROM.prom();
+    let row_refs = rows.each_ref().map(|e| &e[..]);
+    let p4_equ_base = put_vfe_equs(&mut rom, &[0x30, 7, 25, 2, 24, 7, 0xc8], &row_refs);
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    buf.fill(0xa5);
+    assert!(p4.control(CMD_PERF_A0B5, &mut buf) == 0);
+    assert_eq!(buf[0], 0xff);
+    assert_eq!(&buf[1..4], &[0xa5; 3]);
+    assert_eq!(buf[4], 0b0100_0111);
+    assert!(buf[5..0x104].iter().all(|&b| b == 0));
+    assert_eq!(&buf[0x104..0x106], &[0xa5; 2]);
+    assert_eq!(&buf[0x7106..0x7108], &[0xa5; 2]);
+    let expect = |b: &[u8], idx: usize, ty: u8, v: u8, nxt: u16, out_t: u8| {
+        let a = 0x106 + idx * 14;
+        assert_eq!((b[a], b[a + 1], b[a + 2], b[a + 6]), (ty, ty, v, out_t));
+        assert_eq!(u16_at(b, a + 4), nxt);
+        assert_eq!((b[a + 3], &b[a + 7..a + 10]), (0xa5, &[0xa5; 3][..]));
+        a
+    };
+    let a0 = expect(&buf, 0, 3, 2, 0xffff, 6);
+    assert_eq!(&buf[a0 + 10..a0 + 14], &[0xa5; 4]);
+    let a1 = expect(&buf, 1, 2, 0xff, 4, 1);
+    assert_eq!((u16_at(&buf, a1 + 10), u16_at(&buf, a1 + 12)), (0, 5));
+    let a2 = expect(&buf, 2, 1, 0, 0xffff, 0);
+    assert_eq!((u16_at(&buf, a2 + 10), u16_at(&buf, a2 + 12)), (1, 6));
+    for skip in [3usize, 4, 5, 7] {
+        let a = 0x106 + skip * 14;
+        assert!(buf[a..a + 14].iter().all(|&b| b == 0xa5));
+    }
+    let a6 = expect(&buf, 6, 4, 1, 0xffff, 9);
+    assert_eq!(u16_at(&buf, a6 + 10), 2);
+    assert_eq!(&buf[a6 + 12..a6 + 14], &[0xa5; 2]);
+    let mut short = std::vec![0x99u8; 0x7107];
+    assert!(p4.control(CMD_PERF_A0B5, &mut short) == status::INVALID_ARGUMENT.0);
+    let mut tbl = tesla_tables(&rom);
+    let direct = perf_vfe_equs_info_tesla(&tbl, &mut short);
+    assert!(direct == status::INVALID_PARAM_STRUCT && short.iter().all(|&b| b == 0x99));
+    tbl.vfe_equ_mask[31] |= 0x80;
+    assert_eq!(perf_vfe_equs_info_tesla(&tbl, &mut buf), status::OK);
+    assert_eq!(buf[35] & 0x80, 0);
+    tbl.clear();
+    assert!(tbl == VbiosTeslaClocks::EMPTY);
+    // Extended 16-bit index mode (`hsz = 11`, `hdr[9] & 1 != 0`, `ees = 25`, `ecnt = 255`):
+    let mut rom_ext = P40_ROM.prom();
+    let mut e255 = std::vec![[0u8; 25]; 255];
+    e255[0][0] = 2;
+    e255[0][2] = 0x34;
+    e255[0][24] = 0x12;
+    e255[0][11..15].copy_from_slice(&0x0000_2211u32.to_le_bytes());
+    e255[0][15..19].copy_from_slice(&0x0000_4433u32.to_le_bytes());
+    e255[1][0] = 3;
+    e255[1][15..19].copy_from_slice(&0x0001_6655u32.to_le_bytes());
+    e255[1][19..23].copy_from_slice(&0x0000_8877u32.to_le_bytes());
+    e255[254][0] = 6;
+    e255[254][1] = 7;
+    e255[254][11..15].copy_from_slice(&0x0000_0105u32.to_le_bytes());
+    e255[254][23] = 0x0e;
+    let refs255: Vec<&[u8]> = e255.iter().map(|e| e.as_slice()).collect();
+    put_vfe_equs(
+        &mut rom_ext,
+        &[0x30, 11, 25, 1, 25, 255, 0x64, 0, 0, 1, 0],
+        &refs255,
+    );
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom_ext);
+    buf.fill(0xa5);
+    assert!(p40.control(CMD_PERF_A0B5, &mut buf) == 0);
+    assert_eq!((buf[4], buf[35]), (0x03, 0x40));
+    let ea0 = expect(&buf, 0, 2, 0, 0x1234, 0);
+    assert_eq!(
+        (u16_at(&buf, ea0 + 10), u16_at(&buf, ea0 + 12)),
+        (0x3311, 0x4422)
+    );
+    let ea1 = expect(&buf, 1, 1, 0, 0, 0);
+    assert_eq!(
+        (u16_at(&buf, ea1 + 10), u16_at(&buf, ea1 + 12)),
+        (0x7755, 0x8866)
+    );
+    let ea254 = expect(&buf, 254, 4, 7, 0, 14);
+    assert_eq!(u16_at(&buf, ea254 + 10), 0x0105);
+    // `ext_idx = true` with `ees = 24`: `nxt_hi = 0` and `nxt_lo = 0xff` yields `0x00ff`, not `0xffff`.
+    let mut rom_ext24 = P40_ROM.prom();
+    let mut row_ext24 = [0u8; 24];
+    row_ext24[0] = 1;
+    row_ext24[2] = 0xff;
+    put_vfe_equs(
+        &mut rom_ext24,
+        &[0x30, 11, 25, 1, 24, 1, 0x64, 0, 0, 1, 0],
+        &[&row_ext24],
+    );
+    let mut p40_24 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom_ext24);
+    buf.fill(0xa5);
+    assert!(p40_24.control(CMD_PERF_A0B5, &mut buf) == 0);
+    expect(&buf, 0, 3, 0, 0x00ff, 0);
+    // `ees = 23` omits flags byte (`out_type = 0`).
+    let mut e23 = P4_ROM.prom();
+    let mut row23 = [0u8; 23];
+    row23[0] = 1;
+    put_vfe_equs(&mut e23, &[0x30, 7, 25, 1, 23, 1, 1], &[&row23]);
+    let t23 = tesla_tables(&e23);
+    assert!(t23.vfe_equs_read && t23.vfe_equs[0][4] == 0);
+    // Fail-closed paths roll back partial equation writes without disturbing `read`/`rail_mask`.
+    let cleared = |t: &VbiosTeslaClocks, expect_vars: bool| {
+        assert!(t.read && t.rail_mask != 0 && t.vfe_vars_read == expect_vars && !t.vfe_equs_read);
+        assert!(t.vfe_equ_mask == [0; 32] && t.vfe_equs[0] == [0; 9]);
+    };
+    for (off, expect_vars) in [
+        (TeslaRom::PERF_TOKEN + 0x20, false),
+        ((p4_equ_base + 24 + 12) & !3, true),
+    ] {
+        let (mut f, mut rd) = (VbiosTeslaClocks::EMPTY, tesla_try_reader(&rom));
+        let skip = 0x30_0000 + off as u64;
+        read_prom_vbios_tesla_clocks(|a| (a != skip).then(|| rd(a)).flatten(), &mut f);
+        cleared(&f, expect_vars);
+    }
+    let mut bad_cmp = [0u8; 24];
+    bad_cmp[0] = 3;
+    bad_cmp[15..19].copy_from_slice(&(3u32 << 16).to_le_bytes());
+    let mut bad_out_zero_kind = [0u8; 24];
+    bad_out_zero_kind[23] = 5;
+    let mut bad_out_f = [0u8; 24];
+    bad_out_f[0] = 1;
+    bad_out_f[23] = 15;
+    let mut bad_k7 = [0u8; 24];
+    bad_k7[0] = 7;
+    let mut bad_k8 = [0u8; 24];
+    bad_k8[0] = 8;
+    let mut skip_only = [0u8; 24];
+    skip_only[0] = 4;
+    let mut good = [0u8; 24];
+    good[0] = 1;
+    let refs256: [&[u8]; 256] = [&good[..]; 256];
+    let bad_cases: [(&[u8], &[&[u8]]); 9] = [
+        (&[0x30, 7, 25, 1, 22, 1, 1], &[&good[..22]]),
+        (&[0x30, 7, 25, 1, 24, 0, 1], &[]),
+        (&[0x30, 11, 25, 1, 24, 0, 1, 0, 0, 1, 1], &refs256),
+        (&[0x30, 7, 25, 1, 24, 2, 1], &[&good, &bad_out_zero_kind]),
+        (&[0x30, 7, 25, 1, 24, 2, 1], &[&good, &bad_out_f]),
+        (&[0x30, 7, 25, 1, 24, 2, 1], &[&good, &bad_cmp]),
+        (&[0x30, 7, 25, 1, 24, 2, 1], &[&good, &bad_k7]),
+        (&[0x30, 7, 25, 1, 24, 2, 1], &[&good, &bad_k8]),
+        (&[0x30, 7, 25, 1, 24, 1, 1], &[&skip_only]),
+    ];
+    for (hdr, entries) in bad_cases {
+        let mut bad = P4_ROM.prom();
+        put_vfe_equs(&mut bad, hdr, entries);
+        cleared(&tesla_tables(&bad), true);
+    }
 }
 
 #[test]
@@ -50216,4 +50688,278 @@ fn subdevice_event_routes_tesla_p4_only_to_os_nonstall() {
         );
         assert_eq!(rc, expect_ce4, "{boot0:#x}/{pci_id:#x}");
     }
+}
+
+/// GP102 (Tesla P40 `10de:1b38` and GTX 1080 Ti `10de:1b06`): attach slot 22 substitutes
+/// `0x9a_0470` (`_nv044321rm`), and `0x2080_012f` reports Disabled (not Enabled) on P40 when
+/// `0x9a_0470` bit 0 is clear even if `0x9a_050c` reads `0x1011` [O][D].
+#[test]
+fn gp102_ecc_status_uses_9a0470_and_reports_p40_disabled() {
+    use crate::gpu::gp100_inforom::Gp100InfoRom;
+    use crate::rmapi::node::ATTACH_ECC_CONTROL;
+    use crate::rmapi::nvml_ctrl::tests::{prom_reader, prom_with_token};
+
+    static EEN: Gp100InfoRom = Gp100InfoRom {
+        found: true,
+        een_valid: true,
+        een_on: Some(false),
+        ..Gp100InfoRom::EMPTY
+    };
+
+    // Attach slot 22 maps to `0x9a_0470` on GP102 and stays `0x9a_050c` on GV100 / GP100.
+    let (p40_node, _, _, _, _) = pre_gsp_caps_node(0x1320_00a1, 0x1b38);
+    assert_eq!(
+        p40_node.gpu_attach_register(0, ATTACH_ECC_CONTROL),
+        Some(0x9a_0470)
+    );
+    let (v100_node, _, _, _, _) = pre_gsp_caps_node(0x1400_00a1, 0x1db5);
+    assert_eq!(
+        v100_node.gpu_attach_register(0, ATTACH_ECC_CONTROL),
+        Some(0x9a_050c)
+    );
+    let (p100_node, _, _, _, _) = pre_gsp_caps_node(0x1300_00a1, 0x15f8);
+    assert_eq!(
+        p100_node.gpu_attach_register(0, ATTACH_ECC_CONTROL),
+        Some(0x9a_050c)
+    );
+
+    // Reuse the shared `nvml_ctrl` BIT `'i'` PROM fixture for open (Tesla P40), closed (1080 Ti),
+    // and absent (v1 info token without ECC gate) gates.
+    let open_prom = prom_with_token(b'i', 2, 0x44, 0x01);
+    let closed_prom = prom_with_token(b'i', 2, 0x44, 0xfe);
+    let missing_prom = prom_with_token(b'i', 1, 0x44, 0x01);
+
+    let read_state = |ctrl_470: u32, prom: &[u8]| {
+        crate::rmapi::nvml_ctrl::read_gp102_ecc_units(ctrl_470, |addr: u64| match addr {
+            0x9a_050c => Some(0x1011),
+            _ => Some(prom_reader(prom)(addr)),
+        })
+        .unwrap()
+    };
+
+    // Tesla P40 with ECC disabled: `0x2080_012f` returns OK with units 3..6 supported=1, enabled=0
+    // and units 0..1 (FBPA/L2) zeroed.
+    let off_state = read_state(0x2000_0020, &open_prom);
+    assert_eq!(off_state.units, Some(false));
+    assert_eq!(off_state.vbios_ecc_capable, Some(Some(true)));
+    let (st_off, reply_off) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0020);
+            f.apply_gp102_ecc_state(off_state);
+            f.gp100_inforom = Some(&EEN);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_off, 0);
+    for off in [0x00usize, 0x28] {
+        assert_eq!(word(&reply_off, off), 0, "fbpa/l2 off {off:#x}");
+    }
+    for off in [0x78usize, 0xa0, 0xc8, 0xf0] {
+        assert_eq!(word(&reply_off, off), 0x0001_0000, "unit off {off:#x}");
+    }
+
+    // Tesla P40 with ECC enabled (live P40 `0x9a_0470 = 0x2000_0021`, `0x9a_050c = 0x1011`):
+    // `0x2080_012f` returns OK with enabled=1, scrubComplete=1, supported=1.
+    let on_state = read_state(0x2000_0021, &open_prom);
+    assert_eq!(on_state.units, Some(true));
+    assert_eq!(on_state.vbios_ecc_capable, Some(Some(true)));
+    let (st_on, reply_on) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(on_state);
+            f.gp100_inforom = Some(&EEN);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_on, 0);
+    for off in [0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0] {
+        assert_eq!(word(&reply_on, off), 0x0001_0101, "unit on {off:#x}");
+    }
+
+    // Tesla P40 with `0x9a_0470` bit 0 set (`0x2000_0021`) but `0x9a_050c` bit 4 clear (`0x1001`):
+    // stock `_nv044618rm` leaves all ECC units disabled, so `CMD_GPU_ECC_STATUS` reports disabled
+    // units (`enabled=0, scrubComplete=0`) when `EEN` is valid and `NOT_SUPPORTED` without `EEN`.
+    let scrub_clear_state =
+        crate::rmapi::nvml_ctrl::read_gp102_ecc_units(0x2000_0021, |addr| match addr {
+            0x9a_050c => Some(0x1001),
+            _ => panic!("must exit before PROM when 0x9a_050c bit 4 is clear"),
+        })
+        .unwrap();
+    assert_eq!(scrub_clear_state.units, Some(false));
+    assert_eq!(scrub_clear_state.vbios_ecc_capable, None);
+    let (st_sc, reply_sc) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(scrub_clear_state);
+            f.gp100_inforom = Some(&EEN);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_sc, 0);
+    for off in [0x00usize, 0x28] {
+        assert_eq!(word(&reply_sc, off), 0, "scrub-clear fbpa/l2 {off:#x}");
+    }
+    for off in [0x78usize, 0xa0, 0xc8, 0xf0] {
+        assert_eq!(
+            word(&reply_sc, off),
+            0x0001_0000,
+            "scrub-clear unit {off:#x}"
+        );
+    }
+    let (st_sc_no_een, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(scrub_clear_state);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_sc_no_een, status::NOT_SUPPORTED.0);
+
+    // GTX 1080 Ti (closed VBIOS gate): `apply_gp102_ecc_state` propagates `Some(false)` from the
+    // PROM gate without any manual `vbios_ecc_capable` override, so `0x2080_012f` returns
+    // `NOT_SUPPORTED` whether `vbios_ecc_capable` started as `None` or stale `Some(true)` and
+    // whether `0x9a_0470` bit 0 is clear or set.
+    for ctrl in [0x2000_0020u32, 0x2000_0021] {
+        let geforce_state = read_state(ctrl, &closed_prom);
+        assert_eq!(geforce_state.units, None, "{ctrl:#x}");
+        assert_eq!(
+            geforce_state.vbios_ecc_capable,
+            Some(Some(false)),
+            "{ctrl:#x}"
+        );
+        // When VBIOS acquisition has not resolved a gate (`None`), a closed PROM gate populates
+        // `vbios_ecc_capable = Some(false)` and keeps `0x2080_012f` at `NOT_SUPPORTED`.
+        let (st_gf, _) = subdevice_control_with(
+            0x1320_00a1,
+            0x1b06,
+            |f| {
+                f.vbios_ecc_capable = None;
+                f.update_ecc_enabled(ctrl);
+                f.apply_gp102_ecc_state(geforce_state);
+                assert_eq!(f.vbios_ecc_capable, Some(false));
+            },
+            CMD_GPU_ECC_STATUS,
+            std::vec![0u8; 1464],
+        );
+        assert_eq!(st_gf, 0x56, "{ctrl:#x}");
+    }
+
+    // Absent VBIOS gate (`Some(None)`) with ECC on (`0x2000_0021`): when no closed gate was
+    // established (e.g., `vbios_ecc_capable == None`), `0x2080_012f` returns OK (`_nv044618rm`
+    // `0x477bb8`); when VBIOS acquisition already resolved a closed gate (e.g., ACPI), an absent
+    // PROM gate preserves `Some(false)` and keeps `0x2080_012f` at `NOT_SUPPORTED`.
+    let absent_on = read_state(0x2000_0021, &missing_prom);
+    assert_eq!(absent_on.units, Some(true));
+    assert_eq!(absent_on.vbios_ecc_capable, Some(None));
+    let (st_abs_on, reply_abs_on) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.vbios_ecc_capable = None;
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(absent_on);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_abs_on, 0);
+    assert_eq!(word(&reply_abs_on, 0x00), 0x0001_0101);
+    let (st_abs_acpi_closed, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.vbios_ecc_capable = Some(false);
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(absent_on);
+            assert_eq!(f.vbios_ecc_capable, Some(false));
+            assert_eq!(f.gv100_ecc_units, None);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_abs_acpi_closed, status::NOT_SUPPORTED.0);
+    // Conflicting resolved closed ACPI gate (`Some(false)`) vs open PROM gate (`open_prom`,
+    // `0x2000_0021`): the resolved ACPI gate takes precedence, keeping `vbios_ecc_capable =
+    // Some(false)`, `gv100_ecc_units = None`, and `CMD_GPU_ECC_STATUS = NOT_SUPPORTED`.
+    let (st_conflict_acpi, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.vbios_ecc_capable = Some(false);
+            f.update_ecc_enabled(0x2000_0021);
+            f.apply_gp102_ecc_state(on_state);
+            assert_eq!(f.vbios_ecc_capable, Some(false));
+            assert_eq!(f.gv100_ecc_units, None);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_conflict_acpi, status::NOT_SUPPORTED.0);
+
+    // Absent VBIOS gate with ECC off (`0x2000_0020`) and valid `EEN` still returns `NOT_SUPPORTED`,
+    // matching a closed VBIOS gate (`_nv037353rm` requires an open gate to load `EEN`).
+    let absent_off = read_state(0x2000_0020, &missing_prom);
+    assert_eq!(absent_off.units, None);
+    assert_eq!(absent_off.vbios_ecc_capable, Some(None));
+    let (st_abs_off, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0020);
+            f.apply_gp102_ecc_state(absent_off);
+            f.gp100_inforom = Some(&EEN);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_abs_off, status::NOT_SUPPORTED.0);
+
+    // `disable_ecc=1` (`ecc_report_disabled = true`) suppresses `0x2080_012f` (`NOT_SUPPORTED`)
+    // even when hardware `0x9a_0470` bit 0 is set (`ecc_enabled == true`), valid `EEN` is loaded,
+    // and the VBIOS gate is open — preserving hardware `ecc_enabled` for retired-page selection.
+    let mut preserved_hw_ecc = false;
+    let (st_dis, _) = subdevice_control_with(
+        0x1320_00a1,
+        0x1b38,
+        |f| {
+            f.update_ecc_enabled(0x2000_0021);
+            f.ecc_report_disabled = true;
+            f.gv100_ecc_units = None;
+            f.gp100_inforom = Some(&EEN);
+            f.vbios_ecc_capable = Some(true);
+            preserved_hw_ecc = f.ecc_enabled;
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert!(preserved_hw_ecc);
+    assert_eq!(st_dis, status::NOT_SUPPORTED.0);
+    // Non-GP102 (GV100) keeps its existing SD-113 `ecc_enabled` fallback when `gv100_ecc_units` is `None`.
+    let (st_v100, reply_v100) = subdevice_control_with(
+        0x1400_00a1,
+        0x1db5,
+        |f| {
+            f.update_ecc_enabled(0x1011);
+            f.ecc_report_disabled = true;
+            f.gv100_ecc_units = None;
+            f.gp100_inforom = Some(&EEN);
+            f.vbios_ecc_capable = Some(true);
+        },
+        CMD_GPU_ECC_STATUS,
+        std::vec![0u8; 1464],
+    );
+    assert_eq!(st_v100, 0);
+    assert_eq!(word(&reply_v100, 0x00), 0x0001_0101);
 }

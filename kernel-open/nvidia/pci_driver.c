@@ -85,6 +85,15 @@ static void nv_rs_pm_queue_modeset_resume(struct nv_rs_gpu_owner *owner);
 #define NV_RS_PM_QUARANTINE_NONE             0u
 #define NV_RS_PM_QUARANTINE_PERMANENT        2u
 #define NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS 3u
+
+/* The modeset module asks before it hands out memory: what a program maps on such a GPU is never freed (stock
+ * divergence SD-182). BOOT_IN_PROGRESS, in which frees are refused too, normally passes and refuses no buffer. */
+bool nv_rs_modeset_gpu_quarantined(u32 gpu_id);
+bool nv_rs_modeset_gpu_quarantined(u32 gpu_id)
+{
+    return nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT;
+}
+
 #ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";
 #else
@@ -335,6 +344,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     if (!worker_gv100)
         hwmon_error = nv_rs_hwmon_register(pdev);
+    if (hwmon_error == 0)
+        nv_rs_rmapi_hwmon_registered(nv_rs_pdev_gpu_id(pdev));
     if (hwmon_error < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev,

@@ -23319,6 +23319,104 @@ fn legacy_memory_report_handles_reserved_fragmented_and_invalid() {
     assert!(!nv_rs_gpu_uses_client_vram_snapshot(0x1340_00a1, 0x10de, 0x1bb1));
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn rmapi_memory_report_covers_legacy_active_held_missing_gsp_and_invalid_stats() {
+    use nv_rs_core::rmapi::memory::{Backing, Extent, VideoRegion};
+
+    let _pool = lock_test_engine_pool();
+    let mut report = MemoryReport {
+        total: 0,
+        free: 0,
+        largest_free: 0,
+        move_max: 0,
+        stay: [0; Stay::COUNT + 1],
+        stay_known: false,
+    };
+
+    // Null RMAPI_NODE_PTR returns false.
+    {
+        let previous = unsafe { RMAPI_NODE_PTR };
+        unsafe { RMAPI_NODE_PTR = ptr::null_mut() };
+        let ok = unsafe { nv_rs_rmapi_memory_report(0, 0, &mut report) };
+        unsafe { RMAPI_NODE_PTR = previous };
+        assert!(!ok);
+    }
+
+    let test_node = test_rmapi_node();
+    let legacy_gpu = add_test_gpu(test_node.node, 0x71, 0x1436, 0x1263_60a1);
+    let gsp_gpu = add_test_gpu(test_node.node, 0x72, 0x2204, 0x1720_00a1);
+    let gv100_gpu = add_test_gpu(test_node.node, 0x73, 0x1dba, 0x1400_00a1);
+    let vram_total = 4u64 * 1024 * 1024 * 1024;
+    let region = VideoRegion {
+        base: 0x0400_0000,
+        last: 0x3fff_ffff,
+    };
+    let heap_size = region.last - region.base + 1;
+    let pinned = Backing::Video {
+        offset: 0x0400_0000,
+        bytes: 0x0100_0000,
+        page: 0x1000,
+        pte_kind: 0,
+        scatter_id: 0,
+    };
+
+    // SAFETY: `lock_test_engine_pool()` serializes access to `LIVE_ENGINES` and this test owns `test_node`.
+    unsafe {
+        let node = &mut *test_node.node;
+        for gpu_id in [legacy_gpu, gsp_gpu, gv100_gpu] {
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            facts.vram_total_bytes = vram_total;
+            facts.video = Some(region);
+        }
+        assert!(node.classes.memory.pin_export(legacy_gpu, pinned));
+
+        // 1. Active legacy GPU: fallback populates report from the live heap.
+        assert!(nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+        assert_eq!(report.total, heap_size);
+        assert_eq!(report.free, heap_size - 0x0100_0000);
+        assert_eq!(report.largest_free, heap_size - 0x0100_0000);
+        assert_eq!(report.move_max, 0);
+        assert!(!report.stay_known);
+        assert_eq!(report.stay, [0; Stay::COUNT + 1]);
+
+        // 2. Held video heap: refuses to report until hold is cleared.
+        assert!(node.classes.memory.hold_video(legacy_gpu));
+        assert!(!nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+        node.classes.memory.clear_video_hold(legacy_gpu);
+        assert!(nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+
+        // 3. Missing heap / unknown GPU returns false.
+        assert!(!nv_rs_rmapi_memory_report(0xdead_beef, 0, &mut report));
+        node.gpus.facts_mut(legacy_gpu).unwrap().video = None;
+        assert!(!nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+
+        // 4. Unsupported GSP-RM GPU (no `ga10x::get` entry) and qualified PCIe GV100 return false.
+        assert!(!nv_rs_rmapi_memory_report(gsp_gpu, 0, &mut report));
+        assert!(!nv_rs_rmapi_memory_report(gv100_gpu, 0, &mut report));
+
+        // 5. Invalid video extent and failed/absent heap stats return false.
+        node.gpus.facts_mut(legacy_gpu).unwrap().video = Some(VideoRegion {
+            base: 0x0400_0000,
+            last: vram_total,
+        });
+        assert!(!nv_rs_rmapi_memory_report(legacy_gpu, 0, &mut report));
+        assert!(
+            legacy_memory_report(
+                vram_total,
+                Some(Extent {
+                    base: region.base,
+                    last: region.last,
+                }),
+                None,
+            )
+            .is_none()
+        );
+
+        node.classes.memory.unpin_export(legacy_gpu, pinned);
+    }
+}
+
 /// Fills `out` for a reader in the process `pid`; false for a GPU without this report.
 ///
 /// # Safety

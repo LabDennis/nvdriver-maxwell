@@ -1990,6 +1990,7 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
             "nv_rs_dev_dma_skip_sync_safe",
+            "nv_rs_dma_mapped_addr_needs_sync",
             "nv_rs_dma_check_needs_sync",
             "nv_rs_dma_check_whole_sg_sync",
             "nv_rs_rmapi_dma_copy_encoded",
@@ -2014,13 +2015,14 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
         walk = extract_c_struct(source, "nv_rs_dma_sg_walk")
         self._compile_and_run("\n".join((HARNESS_TYPES, HARNESS_MOCKS, walk, extracted, HARNESS_MAIN)), extra_cflags)
 
-    def _run_predicate_harness(self, extra_cflags: list[str]) -> None:
+    def _run_predicate_source(self, kernel_stubs: str, main_src: str, extra_cflags: list[str]) -> None:
         source = RMAPI_NODE_C.read_text(encoding="utf-8")
         extracted = "\n\n".join(
             extract_c_function(source, fn)
             for fn in (
                 "nv_rs_dev_dma_skip_sync_safe",
                 "nv_rs_dma_addr_needs_sync",
+                "nv_rs_dma_mapped_addr_needs_sync",
                 "nv_rs_rmapi_dma_sg_lead_bytes",
                 "nv_rs_dma_sg_walk_start",
                 "nv_rs_dma_sg_walk_next",
@@ -2031,24 +2033,13 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
         )
         # HARNESS_TYPES also holds helpers only the lifecycle harness calls.
         walk = extract_c_struct(source, "nv_rs_dma_sg_walk")
-        self._compile_and_run("\n".join((HARNESS_TYPES, PREDICATE_KERNEL, walk, extracted, PREDICATE_MAIN)),
+        self._compile_and_run("\n".join((HARNESS_TYPES, kernel_stubs, walk, extracted, main_src)),
                               ["-Wno-unused-function", *extra_cflags])
 
+    def _run_predicate_harness(self, extra_cflags: list[str]) -> None:
+        self._run_predicate_source(PREDICATE_KERNEL, PREDICATE_MAIN, extra_cflags)
+
     def _run_non_gpl_iommu_harness(self, extra_cflags: list[str]) -> None:
-        source = RMAPI_NODE_C.read_text(encoding="utf-8")
-        extracted = "\n\n".join(
-            extract_c_function(source, fn)
-            for fn in (
-                "nv_rs_dev_dma_skip_sync_safe",
-                "nv_rs_dma_addr_needs_sync",
-                "nv_rs_rmapi_dma_sg_lead_bytes",
-                "nv_rs_dma_sg_walk_start",
-                "nv_rs_dma_sg_walk_next",
-                "nv_rs_rmapi_dma_single_sg_base",
-                "nv_rs_dma_check_needs_sync",
-                "nv_rs_dma_check_whole_sg_sync",
-            )
-        )
         non_gpl_main = r"""
 static bool check_range(struct nv_rs_rmapi_dma_map *dm, struct nv_rs_rmapi_alloc *alloc,
                         u64 offset, u64 length)
@@ -2152,10 +2143,10 @@ int main(void)
     return 0;
 }
 """
-        walk = extract_c_struct(source, "nv_rs_dma_sg_walk")
-        self._compile_and_run(
-            "\n".join((HARNESS_TYPES, PREDICATE_KERNEL, walk, extracted, non_gpl_main)),
-            ["-Wno-unused-function", "-D__KERNEL__", "-UNV_RS_GPL_IOMMU", "-DCONFIG_IOMMU_API=1", *extra_cflags],
+        self._run_predicate_source(
+            PREDICATE_KERNEL,
+            non_gpl_main,
+            ["-D__KERNEL__", "-UNV_RS_GPL_IOMMU", "-DCONFIG_IOMMU_API=1", *extra_cflags],
         )
 
     def _compile_and_run(self, full_src: str, extra_cflags: list[str]) -> None:

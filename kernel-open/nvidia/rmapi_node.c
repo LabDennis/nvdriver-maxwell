@@ -8041,6 +8041,18 @@ static bool nv_rs_dev_dma_skip_sync_safe(struct device *dev)
 #endif
 }
 
+static bool nv_rs_dma_mapped_addr_needs_sync(const struct nv_rs_rmapi_dma_map *dm,
+                                             const struct nv_rs_rmapi_alloc *alloc,
+                                             u64 pg, dma_addr_t addr, u64 in_page_off)
+{
+#if defined(__KERNEL__) && !defined(NV_RS_GPL_IOMMU)
+    if (dm->needs_sync)
+        return true;
+#endif
+    return pg >= alloc->count ||
+           nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[pg], in_page_off);
+}
+
 /* Checks whether any active non-coherent / bounced (SWIOTLB) streaming DMA mapping
  * of `dm` covering `[ctx->offset, ctx->offset + ctx->length)` requires explicit sync. */
 static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
@@ -8098,14 +8110,8 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
         while (nv_rs_dma_sg_walk_next(&walk)) {
             u64 pg = walk.offset >> PAGE_SHIFT;
 
-#if defined(__KERNEL__) && !defined(NV_RS_GPL_IOMMU)
-            if (dm->needs_sync) {
-                ctx->needs_sync = true;
-                return;
-            }
-#endif
-            if (pg >= alloc->count ||
-                nv_rs_dma_addr_needs_sync(dm->dev, walk.addr, alloc->pages[pg], walk.offset & ~PAGE_MASK)) {
+            if (nv_rs_dma_mapped_addr_needs_sync(dm, alloc, pg, walk.addr,
+                                                 walk.offset & ~PAGE_MASK)) {
                 ctx->needs_sync = true;
                 return;
             }
@@ -8128,14 +8134,7 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
                 u64 in_page_off = ov_start - page_base;
                 dma_addr_t addr = base + (dma_addr_t)ov_start;
 
-#if defined(__KERNEL__) && !defined(NV_RS_GPL_IOMMU)
-                if (dm->needs_sync) {
-                    ctx->needs_sync = true;
-                    return;
-                }
-#endif
-                if (p >= alloc->count ||
-                    nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[p], in_page_off)) {
+                if (nv_rs_dma_mapped_addr_needs_sync(dm, alloc, p, addr, in_page_off)) {
                     ctx->needs_sync = true;
                     return;
                 }
@@ -8161,14 +8160,7 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
                 u64 in_page_off = ov_start - page_base;
                 dma_addr_t addr = (dma_addr_t)(dm->encoded[p] - 1) + (dma_addr_t)in_page_off;
 
-#if defined(__KERNEL__) && !defined(NV_RS_GPL_IOMMU)
-                if (dm->needs_sync) {
-                    ctx->needs_sync = true;
-                    return;
-                }
-#endif
-                if (p >= alloc->count ||
-                    nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[p], in_page_off)) {
+                if (nv_rs_dma_mapped_addr_needs_sync(dm, alloc, p, addr, in_page_off)) {
                     ctx->needs_sync = true;
                     return;
                 }

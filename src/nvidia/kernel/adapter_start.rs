@@ -3232,6 +3232,7 @@ impl PascalFlushOwnerStore {
         // SAFETY: `Self::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
         let inner = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() };
         if inner.markers[slot].is_some()
+            || Self::has_active_marker_for_gpu(inner, gpu_id)
             || inner.in_retry.iter().any(|entry| {
                 matches!(entry, Some((owner_slot, g)) if *owner_slot == slot || *g == gpu_id)
             })
@@ -8978,6 +8979,31 @@ mod pm_verify_tests {
             super::retire_pascal_flush_page(same_gpu_active, &mut guard2).unwrap();
             assert!(crate::gsp_bringup::nv_rs_gpu_pm_retry_dma_leases(gpu_id));
             assert_eq!(fixture_live_dma(), live_before + 7);
+
+            // Regression: an active Reserved or Retiring marker for `gpu_id` on one slot must
+            // block `prepare()` on a different slot for the same `gpu_id`.
+            for marker in [
+                super::PascalFlushMarker::Reserved(pci2, gpu_id),
+                super::PascalFlushMarker::Retiring(pci2, gpu_id),
+            ] {
+                let flags = super::PascalFlushOwnerStore::lock();
+                // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+                let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+                inner.markers[slot] = Some(marker);
+                super::PascalFlushOwnerStore::unlock(flags);
+
+                assert_eq!(
+                    super::PascalFlushOwnerStore::prepare(other_slot, &mut guard2),
+                    Err(-16)
+                );
+
+                let flags = super::PascalFlushOwnerStore::lock();
+                // SAFETY: `PascalFlushOwnerStore::lock()` serializes exclusive access to `PASCAL_FLUSH_OWNERS`.
+                let inner = &mut *super::PASCAL_FLUSH_OWNERS.0.get();
+                assert!(inner.markers[other_slot].is_none());
+                inner.markers[slot] = None;
+                super::PascalFlushOwnerStore::unlock(flags);
+            }
 
             fixture_mmio_disable();
             drop(guard2);

@@ -61,6 +61,8 @@ unsafe extern "C" {
     );
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
+    #[cfg(not(test))]
+    fn nv_rs_uvm_free_pt_pages_batch(cpus: *const *mut c_void, count: u32);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_cached_dma_prefix(
@@ -7817,13 +7819,24 @@ fn managed_flush_worker_retry() -> bool {
     true
 }
 
+#[cfg(test)]
+unsafe fn nv_rs_uvm_free_pt_pages_batch(cpus: *const *mut c_void, count: u32) {
+    for i in 0..count as usize {
+        let cpu = unsafe { ptr::read(cpus.add(i)) };
+        if !cpu.is_null() {
+            unsafe { nv_rs_uvm_free_pt_page(cpu) };
+        }
+    }
+}
+
 fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     if !ptr_array.is_null() {
-        for i in 0..pages {
-            let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-            if !cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(cpu) };
-            }
+        let mut done = 0usize;
+        while done < pages {
+            let chunk = (pages - done).min(MANAGED_INSERT_BATCH);
+            // SAFETY: `done + chunk <= pages`; batch helper skips null slots cleanly.
+            unsafe { nv_rs_uvm_free_pt_pages_batch(ptr_array.add(done), chunk as u32) };
+            done += chunk;
         }
         unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
     }
@@ -8720,6 +8733,44 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
 /// `nv_rs_uvm_lock`.
 static mut HMM_DEFERRED: nv_rs_core::uvm::hmm_faults::DeferredPages =
     nv_rs_core::uvm::hmm_faults::DeferredPages::EMPTY;
+
+/// Whether `va_space` on `gpu_id` is still attached and eligible for non-replayable fault handling.
+///
+/// # Safety
+/// Caller holds `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn r620_va_space_attached(gpu_id: u32, va_space: u64) -> bool {
+    // SAFETY: caller holds `nv_rs_uvm_lock`, under which alone `PAGE_TREES` changes.
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees.iter().any(|t| {
+        t.active
+            && t.gpu_id == gpu_id
+            && t.va_space_key() == va_space
+            && t.hold.takes_new_mappings()
+            && !t.vid_lost
+            && !t.pdb_detached
+    })
+}
+
+/// Non-replayable (CE/PBDMA) fault dispatch for `uvm_r620`: reports `Gone` when `va_space` is no
+/// longer attached on `gpu_id`, otherwise `NotManaged` (eager managed ranges only in this PR).
+///
+/// # Safety
+/// Caller holds `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn r620_nr_fault(
+    gpu_id: u32,
+    va_space: u64,
+    _address: u64,
+    _access: nv_rs_core::uvm::r620_faults::Access,
+) -> nv_rs_core::uvm::r620_service::Serviced {
+    use nv_rs_core::uvm::r620_service::Serviced;
+    // SAFETY: caller holds `nv_rs_uvm_lock`.
+    if !unsafe { r620_va_space_attached(gpu_id, va_space) } {
+        return Serviced::Gone;
+    }
+    Serviced::NotManaged
+}
 
 /// `ServiceIo::service_fault` of the R620 replayable servicer in mode 3 (`uvm_r620`, HMM H3b): stock's
 /// `service_fault_batch_dispatch` choice for the fault at `address` in the GPU VA space `va_space` (the instance table's
@@ -9674,6 +9725,10 @@ const LOST_SERVICE_REFUSAL: NvStatus = status::RC_ERROR;
 /// # Safety
 /// The caller holds `nv_rs_uvm_lock`.
 unsafe fn owner_lost_service(owner: usize, other_owner: usize) -> bool {
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    if !crate::uvm_r620::any_service_lost() {
+        return false;
+    }
     // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the trees change.
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     trees.iter().any(|t| {
@@ -10040,15 +10095,16 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
 /// until it has taken it.
 static mut HMM_MIGRATE_TARGET: Option<(usize, u32, u64, u64)> = None;
 
-/// A GPU's pageable-fault service at one moment. A broken UVM kernel channel withdraws it without `nv_rs_uvm_lock`
-/// (`uvm_r620::kchan_broken`), so a caller takes one [`PageableService::of`] and decides on that: two reads could find
-/// the service neither withdrawn (the first) nor there (the second).
+/// A GPU's pageable-fault service at one moment. A broken UVM kernel channel or recorded service loss withdraws it
+/// without `nv_rs_uvm_lock` (`uvm_r620::kchan_broken`, `uvm_r620::nr_pass`), so a caller takes one
+/// [`PageableService::of`] and decides on that: two reads could find the service neither withdrawn (the first) nor
+/// there (the second).
 #[cfg(not(nv_rs_edu_guest))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageableService {
     Serving,
-    /// Withdrawn by the GPU's broken UVM kernel channel: its fault buffer is still published, but the channel is not
-    /// ready ([`HMM_TARGET_WITHDRAWN`]).
+    /// Withdrawn while its fault buffer is still published, either because its UVM kernel channel is not ready or
+    /// because service loss was recorded (e.g. corrupt non-replayable shadow queue) ([`HMM_TARGET_WITHDRAWN`]).
     Withdrawn,
     /// Never there, or ended with the GPU or its buffer.
     Gone,
@@ -10059,12 +10115,16 @@ impl PageableService {
     fn of(gpu_id: u32) -> Self {
         Self::read(
             || crate::uvm_r620::gpu_hmm(gpu_id),
-            || crate::uvm_r620::published(gpu_id) && !crate::uvm_kchan::ready_gpu(gpu_id),
+            || {
+                crate::uvm_r620::published(gpu_id)
+                    && (crate::uvm_r620::service_lost(gpu_id)
+                        || !crate::uvm_kchan::ready_gpu(gpu_id))
+            },
         )
     }
 
-    /// `serving` is read first and once. The channel stops being ready before the service goes (`uvm_kchan::push_on`),
-    /// so a service that `serving` finds withdrawn is `broken` afterwards.
+    /// `serving` is read first and once. The channel stops being ready (or `lost` is set) before the service goes
+    /// (`uvm_kchan::push_on`, `uvm_r620::hmm_lost`), so a service that `serving` finds withdrawn is `broken` afterwards.
     fn read(serving: impl FnOnce() -> bool, broken: impl FnOnce() -> bool) -> Self {
         if serving() {
             Self::Serving
@@ -27651,5 +27711,98 @@ mod tests {
 
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn r620_nr_fault_checks_attached_va_space_state() {
+        use nv_rs_core::uvm::r620_faults::Access;
+        use nv_rs_core::uvm::r620_service::Serviced;
+
+        const GPU: u32 = 0x5137;
+        let _guard = PageTreesTestGuard::lock();
+        unsafe {
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            trees.clear();
+            let mut t = SysmemPageTree::new();
+            t.active = true;
+            t.gpu_id = GPU;
+            t.root_phys = 0x1000_0000;
+            let key = t.va_space_key();
+            assert!(!r620_va_space_attached(GPU, key));
+            assert_eq!(r620_nr_fault(GPU, key, 0x2000, Access::Read), Serviced::Gone);
+
+            trees.push(t).unwrap();
+            assert!(r620_va_space_attached(GPU, key));
+            assert_eq!(
+                r620_nr_fault(GPU, key, 0x2000, Access::Read),
+                Serviced::NotManaged
+            );
+            assert!(!r620_va_space_attached(GPU + 1, key));
+            assert_eq!(
+                r620_nr_fault(GPU + 1, key, 0x2000, Access::Read),
+                Serviced::Gone
+            );
+
+            trees.as_mut_slice()[0].vid_lost = true;
+            assert!(!r620_va_space_attached(GPU, key));
+            assert_eq!(r620_nr_fault(GPU, key, 0x2000, Access::Read), Serviced::Gone);
+            trees.as_mut_slice()[0].vid_lost = false;
+
+            // Quarantined but still attached trees must reach NotManaged (kill path), not Gone.
+            trees.as_mut_slice()[0].tlb_rollback_pending = true;
+            assert!(trees.as_mut_slice()[0].is_quarantined());
+            assert!(r620_va_space_attached(GPU, key));
+            assert_eq!(
+                r620_nr_fault(GPU, key, 0x2000, Access::Read),
+                Serviced::NotManaged
+            );
+            trees.as_mut_slice()[0].tlb_rollback_pending = false;
+
+            trees.as_mut_slice()[0].clear_refused = true;
+            assert!(trees.as_mut_slice()[0].is_quarantined());
+            assert!(r620_va_space_attached(GPU, key));
+            assert_eq!(
+                r620_nr_fault(GPU, key, 0x2000, Access::Read),
+                Serviced::NotManaged
+            );
+            trees.as_mut_slice()[0].clear_refused = false;
+
+            // Only an actually detached page directory returns Gone.
+            trees.as_mut_slice()[0].pdb_detached = true;
+            assert!(!r620_va_space_attached(GPU, key));
+            assert_eq!(r620_nr_fault(GPU, key, 0x2000, Access::Read), Serviced::Gone);
+            trees.as_mut_slice()[0].pdb_detached = false;
+
+            trees.as_mut_slice()[0].active = false;
+            assert!(!r620_va_space_attached(GPU, key));
+            assert_eq!(r620_nr_fault(GPU, key, 0x2000, Access::Write), Serviced::Gone);
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn service_loss_with_ready_kchan_reports_withdrawn() {
+        const GPU: u32 = 0x0007_0099;
+        crate::ga10x_objects::tests::with_ram_backed_test_gpu(GPU, 0x8a0_0000, 64, false, |g| {
+            crate::uvm_kchan::with_ready_port_for_test(GPU, || {
+                assert!(crate::uvm_kchan::ready_gpu(GPU));
+                crate::uvm_r620::tests::with_published_buffer(g, || {
+                    crate::uvm_r620::tests::serve_pageable_faults(GPU);
+                    assert_eq!(PageableService::of(GPU), PageableService::Serving);
+
+                    // Record service loss while the kernel channel stays ready.
+                    crate::uvm_r620::kchan_broken(GPU);
+                    assert!(crate::uvm_kchan::ready_gpu(GPU));
+                    assert!(crate::uvm_r620::service_lost(GPU));
+                    assert_eq!(PageableService::of(GPU), PageableService::Withdrawn);
+                    // SAFETY: null file pointer is never dereferenced because PageableService::Withdrawn returns early.
+                    let rc = unsafe { nv_rs_uvm_hmm_migrated_check(ptr::null(), GPU, 0, 0, 0) };
+                    assert_eq!(rc, HMM_TARGET_WITHDRAWN);
+                });
+                // Once the buffer is withdrawn/retired, ordinary teardown classifies as Gone.
+                assert_eq!(PageableService::of(GPU), PageableService::Gone);
+            });
+        });
     }
 }

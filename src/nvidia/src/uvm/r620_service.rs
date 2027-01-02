@@ -473,6 +473,28 @@ impl InstanceTable {
         }
     }
 
+    /// Clears the kill mark of the live registration `(token, aperture, inst_ptr, chid, generation)`, so a later
+    /// fatal fault on it can queue a kill again (after its report was refused or not answered). Does nothing when
+    /// the registration is no longer live.
+    pub fn clear_killed_for(
+        &mut self,
+        token: u64,
+        aperture: Aperture,
+        inst_ptr: u64,
+        chid: u32,
+        generation: u64,
+    ) {
+        if !self.holds(token, aperture, inst_ptr, chid, generation) {
+            return;
+        }
+        if let Some(i) = self.tokens[..self.entries().len()]
+            .iter()
+            .position(|&t| t == token)
+        {
+            self.killed[i] = false;
+        }
+    }
+
     /// Whether [`Self::insert`] of `token` with `entry` replaces live entry `i`.
     fn replaces(&self, i: usize, token: u64, entry: &InstanceEntry) -> bool {
         let e = &self.entries[i];

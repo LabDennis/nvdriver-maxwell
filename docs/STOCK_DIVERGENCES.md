@@ -2327,7 +2327,10 @@ Existing entries keep their original numbers.
 - **nvdriver:** every GPU's pass, the publication of its buffer and its instance table take one
   `nv_rs_uvm_r620_fault_mutex` (`Lock::FaultService`), and a push holds its GPU's producer mutex across its wait
   (#2071 steps 2a and 2b; one producer mutex per GPU since the follow-up to #2708, so a push waited for on one GPU
-  holds up no push on another, only the other GPUs' passes through the fault service mutex). The fault poll worker runs the pass without the RM API node lock, except for a GPU whose
+  holds up no push on another, only the other GPUs' passes through the fault service mutex). On idle ticks the fault
+  poll worker checks `nv_rs_uvm_r620_sysmem_has_valid()` without taking `nv_rs_uvm_lock` or doing BAR0 MMIO, backs off
+  to 25 ms when no valid sysmem fault entry is present (with a periodic sweep every 16 ticks, woken immediately on
+  legacy IRQ or new work via `mod_delayed_work`), and logs serviced batches at `pr_debug`. The fault poll worker runs the pass without the RM API node lock, except for a GPU whose
   UVM kernel channel has USERD in video memory (the sysmem USERD fell back, klog "uvm kchan: userd (in sysmem, addr,
   reason)" with 0): its pushes write GP_PUT through the stateful BAR0 window, so its pass runs in the worker's part
   under that lock. Until #2071 step 2c a GPU in mode 3 (`uvm_r620_faults=3`) is passed only when the worker gets

@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def extract_function(rel_path: str, qualifiers: str, name: str) -> str:
     source = (ROOT / rel_path).read_text()
-    pattern = rf"(?m)^{re.escape(qualifiers)} {re.escape(name)}\([\s\S]*?\n\}}"
+    # The parameter list may not contain `;` or `{`, so a forward declaration of the same function
+    # (rmapi_node.c declares some of them ahead of the AER peer-recovery worker) is skipped.
+    pattern = rf"(?m)^{re.escape(qualifiers)} {re.escape(name)}\([^;{{]*\)\s*\{{[\s\S]*?\n\}}"
     match = re.search(pattern, source)
     if not match:
         raise AssertionError(f"could not find `{qualifiers} {name}` in {rel_path}")

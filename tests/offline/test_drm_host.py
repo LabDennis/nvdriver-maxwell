@@ -4493,6 +4493,62 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_drm_assert_clean();
     }
 
+    /* A DMA-BUF put deferred by BAR1 revocation (nv_rs_vidmem_put_dmabuf) is still pending when the module
+     * unloads: module exit must run it (flush_delayed_work(&nv_rs_vidmem_put_work)) and leave no work behind. */
+    static void test_vidmem_deferred_put_drained_on_exit(void)
+    {
+        mock_drm_reset();
+        /* A vidmem export needs the GPU's PCI device (nv_dev->pdev). */
+        struct pci_dev pdev;
+        struct pci_bus pbus = { .number = 0x11, .domain_nr = 0 };
+        memset(&pdev, 0, sizeof(pdev));
+        pdev.dev.bus = &pci_bus_type;
+        pdev.bus = &pbus;
+        pdev.class = (PCI_BASE_CLASS_DISPLAY << 16);
+        M.caps_os_dev_ptr = &pdev.dev;
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x306u;
+        M.run_work_inline = false;
+        assert(mock_drm_module_init() == 0);
+        struct drm_device *dev = M.registered_devs[0];
+        struct drm_driver *drv = M.captured_driver;
+
+        struct file f1 = { .refs = 1 };
+        struct drm_file fp;
+        memset(&fp, 0, sizeof(fp));
+        fp.filp = &f1;
+        assert(drv->open(dev, &fp) == 0);
+
+        M.alloc_vidmem = true;
+        M.alloc_bar1_phys = 0xe2000000ULL;
+        struct uapi_alloc_nvkms ap = { .memory_size = PAGE_SIZE, .block_linear = 0 };
+        assert(find_ioctl(drv, 0x0b)(dev, &ap, &fp) == 0 && ap.handle > 0);
+        struct drm_gem_object *vid_obj = M.handles[ap.handle];
+        struct nv_rs_kms_memory *vid_mem = M.last_alloc_mem;
+        struct dma_buf *dmabuf = vid_obj->funcs->export(vid_obj, 0);
+        assert(!IS_ERR(dmabuf) && dmabuf->refs == 1);
+
+        /* Permanent revocation takes a reference on the export and defers its put to nv_rs_vidmem_put_work. */
+        int pending_before = mock_pending_work_count() + mock_pending_dwork_count();
+        zap_mem_bar1_revokers(vid_mem);
+        assert(dmabuf->refs == 2);
+        assert(mock_pending_work_count() + mock_pending_dwork_count() == pending_before + 1);
+
+        /* Drop every other reference first: the queued put is the last one on the export (and, through it,
+         * on the GEM object), so only module exit can release them. */
+        dma_buf_put(dmabuf);
+        assert(dmabuf->refs == 1);
+        close_handle(&fp, ap.handle);
+        drv->postclose(dev, &fp);
+        assert(mock_pending_work_count() + mock_pending_dwork_count() == pending_before + 1);
+
+        mock_drm_module_exit();
+        assert(mock_pending_work_count() == 0 && mock_pending_dwork_count() == 0);
+        M.alloc_vidmem = false;
+        M.caps_os_dev_ptr = NULL;
+        mock_drm_assert_clean();
+    }
+
     int main(int argc, char **argv)
     {
         char buf[64] = { 0 };
@@ -4521,6 +4577,8 @@ TEST_HARNESS_C = textwrap.dedent(
             test_flush_targets_only_requested_work();
         else if (strcmp(name, "semsurf_retry_isolated") == 0)
             test_semsurf_retry_isolated_per_context();
+        else if (strcmp(name, "vidmem_put_exit") == 0)
+            test_vidmem_deferred_put_drained_on_exit();
         else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 2;
@@ -4620,6 +4678,9 @@ class DrmHostTests(unittest.TestCase):
 
     def test_semsurf_retry_isolated_per_context(self) -> None:
         self._run_case("semsurf_retry_isolated")
+
+    def test_vidmem_deferred_put_drained_on_exit(self) -> None:
+        self._run_case("vidmem_put_exit")
 
 
 if __name__ == "__main__":

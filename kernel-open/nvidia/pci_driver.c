@@ -750,6 +750,20 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
         dev_warn(&pdev->dev, "diagnostic session cleanup reported error during PM suspend (%d)\n",
                  clean_err);
 
+    if (runtime) {
+        u32 peer_ids[1];
+        u32 n_peers = 0;
+
+        if (!nv_rs_rmapi_inbound_direct_bar1_peers(gpu_id, peer_ids, 1, &n_peers) ||
+            n_peers > 0) {
+            dev_warn(&pdev->dev,
+                     "inbound direct-BAR1 peer appeared before D3hot (gpu_id=0x%08x, n_peers=%u); aborting runtime PM suspend\n",
+                     gpu_id, n_peers);
+            nv_rs_pci_put(lease);
+            return -EBUSY;
+        }
+    }
+
     nv_rs_pci_advance_suspend_dma_gen(lease);
     nv_rs_pci_put(lease);
     return nv_rs_pm_enter_d3hot(pdev, runtime);
@@ -1889,8 +1903,10 @@ static pci_ers_result_t nv_rs_aer_disconnect(struct pci_dev *pdev,
                                              struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
     nv_rs_aer_close_access(owner);
-    if (gpu_id)
+    if (gpu_id) {
+        nv_rs_rmapi_aer_peer_restart_cancel(gpu_id);
         nv_rs_rmapi_schedule_revoke_lost(gpu_id);
+    }
     nv_rs_dmabuf_invalidate_pdev_nowait(pdev);
     return PCI_ERS_RESULT_DISCONNECT;
 }
@@ -2252,6 +2268,8 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
             nv_rs_rmapi_restore_bar1_suspend(gpu_id);
         nv_rs_gpu_owner_set_aer_drain_ok(owner, false);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
+        if (gpu_id)
+            nv_rs_rmapi_aer_peer_restart_kick(gpu_id);
     } else {
         nv_rs_dmabuf_restore_aer_pdev(pdev);
     }

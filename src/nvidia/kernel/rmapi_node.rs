@@ -170,6 +170,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_gpu_is_runtime_suspended(gpu_id: u32) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool) -> i32;
@@ -3150,6 +3152,11 @@ pub(crate) unsafe fn retain_direct_peer_bar1_bus(
         if !pcie_direct_bar1_allowed(local_gpu, owner_gpu) {
             return None;
         }
+        if nv_rs_rmapi_gpu_is_runtime_suspended(local_gpu)
+            || nv_rs_rmapi_gpu_is_runtime_suspended(owner_gpu)
+        {
+            return None;
+        }
         let end = vram_off.checked_add(len)?;
         if end > bar1_identity_bytes(owner_gpu) {
             return None;
@@ -3344,7 +3351,11 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
                 || lacks_p2p_mailbox(gpu_b)
                 || gpus.has_translating_iommu(gpu_a)
                 || gpus.has_translating_iommu(gpu_b));
-        if force_direct && !direct_allowed {
+        if force_direct
+            && (!direct_allowed
+                || nv_rs_rmapi_gpu_is_runtime_suspended(gpu_a)
+                || nv_rs_rmapi_gpu_is_runtime_suspended(gpu_b))
+        {
             return None;
         }
         let allow_mailbox_fallback = pcie_p2p_allowed(gpu_a, gpu_b);

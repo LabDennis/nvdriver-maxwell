@@ -2358,6 +2358,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     { (void)o; (void)timeout_ms; if (out_stop_posted) *out_stop_posted = true; return true; }
     void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
     int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
+    bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return false; }
+    bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *o) { (void)o; return false; }
     bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
     void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void)pci; (void)blocked; }
     void *nv_rs_pci_pdev(struct nv_rs_pci *pci) { (void)pci; return NULL; }

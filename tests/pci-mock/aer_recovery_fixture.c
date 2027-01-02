@@ -105,6 +105,8 @@ static bool lease_available = true;
 #define nv_rs_rmapi_aer_quiesce_direct_bar1_peers(gpu_id, deadline, stopped, count, cap) \
     ((void)(gpu_id), (void)(deadline), (void)(stopped), (void)(cap), *(count) = 0, true)
 #define nv_rs_rmapi_aer_restart_direct_bar1_peers(stopped, count) ((void)(stopped), (void)(count))
+#define nv_rs_rmapi_aer_peer_restart_kick(gpu_id) ((void)(gpu_id))
+#define nv_rs_rmapi_aer_peer_restart_cancel(gpu_id) ((void)(gpu_id))
 #define nv_rs_pci_close_access(lease) ((void)(lease))
 #define nv_rs_pci_aer_quiesce_until(lease, hard, deadline) ((void)(lease), (void)(hard), (void)(deadline), true)
 #define nv_rs_pci_clear_suspend_dma_revoked(lease) ((void)(lease), false)

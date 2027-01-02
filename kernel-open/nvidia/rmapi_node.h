@@ -160,6 +160,9 @@ bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadlin
                                                u32 *stopped_peers, u32 *stopped_count,
                                                u32 max_peers);
 void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 stopped_count);
+void nv_rs_rmapi_aer_peer_restart_kick(u32 gpu_id);
+void nv_rs_rmapi_aer_peer_restart_cancel(u32 gpu_id);
+bool nv_rs_rmapi_gpu_is_runtime_suspended(u32 gpu_id);
 int nv_rs_rmapi_quiesce_runtime_bar1(u32 gpu_id);
 int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32 gpu_id, u64 *out_seq);
 void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id);

@@ -12166,6 +12166,7 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
                                                      u64 expected_runtime_seq);
 
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
+extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_rmapi_inbound_direct_bar1_peers(u32 target_gpu_id, u32 *out_gpu_ids,
                                                   u32 cap, u32 *out_count);
 extern bool nv_rs_rmapi_aer_retire_inactive_peer(u32 target_gpu_id, u32 peer_gpu_id,
@@ -12253,19 +12254,59 @@ static void nv_rs_aer_peer_restart_work_fn(struct work_struct *work)
             if (!peer_owner)
                 continue;
             rc = nv_rs_gpu_owner_runtime_start(peer_owner);
-            nv_rs_rmapi_start_done(peer_node);
-            if (rc == -EBUSY && todo[slot].retries < 200 &&
-                !READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+            if (rc == -EAGAIN && !READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+                bool armed = false;
+
                 spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
                 if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping) &&
+                    nv_rs_rmapi_gpu_nodes[slot].live &&
+                    nv_rs_rmapi_gpu_nodes[slot].gpu_id == peer_gpu_id &&
+                    nv_rs_rmapi_gpu_nodes[slot].generation == gen &&
                     !nv_rs_aer_peer_recovery[slot].pending_restart) {
                     nv_rs_aer_peer_recovery[slot].pending_restart = true;
                     nv_rs_aer_peer_recovery[slot].gpu_id = peer_gpu_id;
                     nv_rs_aer_peer_recovery[slot].generation = gen;
-                    nv_rs_aer_peer_recovery[slot].retries = todo[slot].retries + 1;
-                    requeue = true;
+                    nv_rs_aer_peer_recovery[slot].retries = todo[slot].retries;
+                    armed = true;
                 }
                 spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+                if (armed) {
+                    bool still_recovering;
+
+                    smp_mb();
+                    still_recovering = nv_rs_gpu_owner_aer_recovering(peer_owner);
+                    if (!still_recovering) {
+                        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+                        if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping) &&
+                            nv_rs_aer_peer_recovery[slot].pending_restart &&
+                            nv_rs_aer_peer_recovery[slot].gpu_id == peer_gpu_id &&
+                            nv_rs_aer_peer_recovery[slot].generation == gen) {
+                            if (todo[slot].retries < 200) {
+                                nv_rs_aer_peer_recovery[slot].retries = todo[slot].retries + 1;
+                                requeue = true;
+                            } else {
+                                nv_rs_aer_peer_recovery[slot].pending_restart = false;
+                            }
+                        }
+                        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+                    }
+                }
+                nv_rs_rmapi_start_done(peer_node);
+            } else {
+                nv_rs_rmapi_start_done(peer_node);
+                if (rc == -EBUSY && todo[slot].retries < 200 &&
+                    !READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+                    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+                    if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping) &&
+                        !nv_rs_aer_peer_recovery[slot].pending_restart) {
+                        nv_rs_aer_peer_recovery[slot].pending_restart = true;
+                        nv_rs_aer_peer_recovery[slot].gpu_id = peer_gpu_id;
+                        nv_rs_aer_peer_recovery[slot].generation = gen;
+                        nv_rs_aer_peer_recovery[slot].retries = todo[slot].retries + 1;
+                        requeue = true;
+                    }
+                    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+                }
             }
         }
     }
@@ -12444,6 +12485,67 @@ void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 sto
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     if (queued)
         queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_aer_peer_restart_work, 0);
+}
+
+void nv_rs_rmapi_aer_peer_restart_kick(u32 gpu_id)
+{
+    unsigned long flags;
+    bool queued = false;
+    int slot;
+
+    if (!gpu_id)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
+        for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+            if (nv_rs_aer_peer_recovery[slot].pending_restart &&
+                nv_rs_aer_peer_recovery[slot].gpu_id == gpu_id) {
+                queued = true;
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (queued)
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_aer_peer_restart_work, 0);
+}
+
+void nv_rs_rmapi_aer_peer_restart_cancel(u32 gpu_id)
+{
+    unsigned long flags;
+    int slot;
+
+    if (!gpu_id)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+        if (nv_rs_aer_peer_recovery[slot].gpu_id == gpu_id) {
+            nv_rs_aer_peer_recovery[slot].pending_restart = false;
+            nv_rs_aer_peer_recovery[slot].retries = 0;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+bool nv_rs_rmapi_gpu_is_runtime_suspended(u32 gpu_id)
+{
+    unsigned long flags;
+    bool suspended = false;
+    int slot;
+
+    if (!gpu_id)
+        return false;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (slot = 0; slot < NV_RS_RMAPI_MAX_GPUS; slot++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[slot];
+
+        if (node->live && node->gpu_id == gpu_id && node->owner) {
+            suspended = nv_rs_gpu_pm_is_runtime_suspended(nv_rs_gpu_owner_state(node->owner));
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return suspended;
 }
 
 int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32 gpu_id, u64 *out_seq)

@@ -919,6 +919,8 @@ bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadlin
 }
 void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 stopped_count)
 { (void)stopped_peers; (void)stopped_count; }
+void nv_rs_rmapi_aer_peer_restart_kick(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_rmapi_aer_peer_restart_cancel(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigned long deadline)
 {
     (void)pci; (void)revoke_dma; (void)deadline;

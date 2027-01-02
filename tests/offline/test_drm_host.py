@@ -343,6 +343,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define DECLARE_WORK(n, f) struct work_struct n = { .func = (f) }
         #define INIT_DELAYED_WORK(dw, f) do { (dw)->work.func = (f); } while (0)
         #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .work = { .func = (f) } }
+        #define to_delayed_work(w) container_of((w), struct delayed_work, work)
 
         /* ---- Basic kernel structs ---- */
         typedef struct { u64 pgprot; } pgprot_t;
@@ -1122,6 +1123,10 @@ MOCK_HEADERS: dict[str, str] = {
             u64 last_semsurf_signaled_val;
             bool semsurf_cancel_advances_ret;
             int semsurf_advance_calls;
+            u64 semsurf_fail_index;
+            int semsurf_fail_rc;
+            int semsurf_fail_remaining;
+            int usleep_calls;
 
             /* Head commit recording */
             int commit_head_calls;
@@ -1159,9 +1164,10 @@ MOCK_HEADERS: dict[str, str] = {
         #define jiffies (M.jiffies_val)
 
         static inline unsigned long msecs_to_jiffies(unsigned int m) { return m; }
+        static inline unsigned long usecs_to_jiffies(unsigned int u) { return (u + 999U) / 1000U; }
         static inline bool time_after(unsigned long a, unsigned long b) { return (long)(b - a) < 0; }
         static inline bool time_after_eq(unsigned long a, unsigned long b) { return (long)(a - b) >= 0; }
-        static inline void usleep_range(unsigned long a, unsigned long b) { (void)a; (void)b; }
+        static inline void usleep_range(unsigned long a, unsigned long b) { (void)a; (void)b; M.usleep_calls++; }
         static inline void rcu_barrier(void) {}
         static inline bool capable(int cap) { (void)cap; return true; }
         static inline unsigned long rlimit(unsigned int r) { (void)r; return 64UL << 20; }
@@ -1172,6 +1178,7 @@ MOCK_HEADERS: dict[str, str] = {
         void mock_drm_assert_clean(void);
         int mock_pending_work_count(void);
         int mock_pending_dwork_count(void);
+        unsigned long mock_pending_dwork_delay(int idx);
         void mock_run_delayed_work(struct delayed_work *dwork);
         void mock_pump_zero_delay_dworks(void);
 
@@ -1761,6 +1768,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
     int mock_pending_work_count(void) { return g_pending_work_count; }
     int mock_pending_dwork_count(void) { return g_pending_dwork_count; }
+    unsigned long mock_pending_dwork_delay(int idx) {
+        assert(idx >= 0 && idx < g_pending_dwork_count);
+        return g_pending_dwork_delays[idx];
+    }
     static bool pending_work_remove(struct work_struct *work) {
         if (!work) return false;
         for (int i = 0; i < g_pending_work_count; i++) {
@@ -2631,9 +2642,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)ss; return M.semsurf_cancel_advances_ret;
     }
     int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index, u64 pre, u64 post) {
-        (void)ss; (void)index; (void)pre;
+        (void)ss; (void)pre;
         assert(M.active_spinlocks == 0);
         M.semsurf_advance_calls++;
+        if (M.semsurf_fail_remaining > 0 && index == M.semsurf_fail_index) {
+            M.semsurf_fail_remaining--;
+            return M.semsurf_fail_rc;
+        }
         M.last_semsurf_signaled_val = post;
         return 0;
     }
@@ -4374,6 +4389,110 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_drm_assert_clean();
     }
 
+    static void test_semsurf_retry_isolated_per_context(void)
+    {
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x305u;
+        M.run_work_inline = false;
+        assert(mock_drm_module_init() == 0);
+        struct drm_device *dev = M.registered_devs[0];
+        struct drm_driver *drv = M.captured_driver;
+
+        struct file f1 = { .refs = 1 };
+        struct drm_file fp;
+        memset(&fp, 0, sizeof(fp));
+        fp.filp = &f1;
+        assert(drv->open(dev, &fp) == 0);
+
+        struct uapi_semsurf_ctx ctx_a = { .index = 0 };
+        struct uapi_semsurf_ctx ctx_b = { .index = 1 };
+        assert(find_ioctl(drv, 0x14)(dev, &ctx_a, &fp) == 0 && ctx_a.handle > 0);
+        assert(find_ioctl(drv, 0x14)(dev, &ctx_b, &fp) == 0 && ctx_b.handle > 0);
+
+        struct dma_fence *fence_a = kzalloc(sizeof(*fence_a), GFP_KERNEL);
+        struct dma_fence *fence_b = kzalloc(sizeof(*fence_b), GFP_KERNEL);
+        spinlock_t lock_a = { 0 }, lock_b = { 0 };
+        dma_fence_init64(fence_a, NULL, &lock_a, 101, 1);
+        dma_fence_init64(fence_b, NULL, &lock_b, 102, 1);
+        M.sync_fds[21] = fence_a;
+        M.sync_fds[22] = fence_b;
+
+        struct uapi_semsurf_fence_wait wait_a = {
+            .fence_context_handle = ctx_a.handle, .fd = 21,
+            .pre_wait_value = 10, .post_wait_value = 11,
+        };
+        struct uapi_semsurf_fence_wait wait_b = {
+            .fence_context_handle = ctx_b.handle, .fd = 22,
+            .pre_wait_value = 30, .post_wait_value = 31,
+        };
+        assert(find_ioctl(drv, 0x16)(dev, &wait_a, &fp) == 0);
+        assert(find_ioctl(drv, 0x16)(dev, &wait_b, &fp) == 0);
+
+        /* Fail context A with -ENOMEM once, queue both A and B on the shared drainer. */
+        M.semsurf_fail_index = 0;
+        M.semsurf_fail_rc = -ENOMEM;
+        M.semsurf_fail_remaining = 1;
+        M.usleep_calls = 0;
+        assert(dma_fence_signal(fence_a) == 0);
+        assert(dma_fence_signal(fence_b) == 0);
+        mock_pump_zero_delay_dworks();
+
+        /* B finished immediately with zero sleeps; A backed off onto its own delayed work. */
+        assert(M.usleep_calls == 0);
+        assert(M.last_semsurf_signaled_val == 31);
+        assert(mock_pending_dwork_count() == 1);
+        assert(mock_pending_dwork_delay(0) > 0);
+
+        /* Trigger A's delayed retry work: succeeds now and clears pending work. */
+        mock_run_delayed_work(M.last_delayed_work);
+        assert(M.last_semsurf_signaled_val == 11);
+        assert(mock_pending_dwork_count() == 0);
+
+        /* Re-arm A's retry work and verify context close cancels it cleanly. */
+        struct dma_fence *fence_a2 = kzalloc(sizeof(*fence_a2), GFP_KERNEL);
+        dma_fence_init64(fence_a2, NULL, &lock_a, 101, 2);
+        M.sync_fds[23] = fence_a2;
+        struct uapi_semsurf_fence_wait wait_a2 = {
+            .fence_context_handle = ctx_a.handle, .fd = 23,
+            .pre_wait_value = 11, .post_wait_value = 12,
+        };
+        assert(find_ioctl(drv, 0x16)(dev, &wait_a2, &fp) == 0);
+        M.semsurf_fail_remaining = 1;
+        assert(dma_fence_signal(fence_a2) == 0);
+        mock_pump_zero_delay_dworks();
+        assert(mock_pending_dwork_count() == 1);
+        close_handle(&fp, ctx_a.handle);
+        assert(mock_pending_dwork_count() == 0);
+
+        /* Re-arm B's retry work and verify module exit drains it cleanly with no leaks. */
+        struct dma_fence *fence_b2 = kzalloc(sizeof(*fence_b2), GFP_KERNEL);
+        dma_fence_init64(fence_b2, NULL, &lock_b, 102, 2);
+        M.sync_fds[24] = fence_b2;
+        struct uapi_semsurf_fence_wait wait_b2 = {
+            .fence_context_handle = ctx_b.handle, .fd = 24,
+            .pre_wait_value = 31, .post_wait_value = 32,
+        };
+        assert(find_ioctl(drv, 0x16)(dev, &wait_b2, &fp) == 0);
+        M.semsurf_fail_index = 1;
+        M.semsurf_fail_remaining = 1;
+        assert(dma_fence_signal(fence_b2) == 0);
+        mock_pump_zero_delay_dworks();
+        assert(mock_pending_dwork_count() == 1);
+
+        M.sync_fds[21] = M.sync_fds[22] = M.sync_fds[23] = M.sync_fds[24] = NULL;
+        dma_fence_put(fence_a);
+        dma_fence_put(fence_b);
+        dma_fence_put(fence_a2);
+        dma_fence_put(fence_b2);
+        close_handle(&fp, ctx_b.handle);
+        assert(mock_pending_dwork_count() == 0);
+        drv->postclose(dev, &fp);
+        mock_drm_module_exit();
+        assert(mock_pending_dwork_count() == 0);
+        mock_drm_assert_clean();
+    }
+
     int main(int argc, char **argv)
     {
         char buf[64] = { 0 };
@@ -4400,6 +4519,8 @@ TEST_HARNESS_C = textwrap.dedent(
             test_dpp_partner_connectors();
         else if (strcmp(name, "flush_targets_only") == 0)
             test_flush_targets_only_requested_work();
+        else if (strcmp(name, "semsurf_retry_isolated") == 0)
+            test_semsurf_retry_isolated_per_context();
         else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 2;
@@ -4496,6 +4617,9 @@ class DrmHostTests(unittest.TestCase):
 
     def test_flush_targets_only_requested_work(self) -> None:
         self._run_case("flush_targets_only")
+
+    def test_semsurf_retry_isolated_per_context(self) -> None:
+        self._run_case("semsurf_retry_isolated")
 
 
 if __name__ == "__main__":

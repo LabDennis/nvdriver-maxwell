@@ -591,6 +591,9 @@ struct nv_rs_gem_object {
 	u64 fence_sem_index;
 	spinlock_t fence_signal_lock;
 	struct list_head fence_signal_list;
+	struct delayed_work fence_signal_retry_dwork;
+	struct list_head fence_retry_link;
+	bool fence_signal_retry_armed;
 	struct mutex fence_signal_mutex;
 	struct mutex fence_ctx_lifecycle_lock;
 	atomic_t fence_signal_err;
@@ -643,7 +646,9 @@ static void nv_rs_fence_release_drain_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_fence_release_dwork, nv_rs_fence_release_drain_fn);
 static DEFINE_SPINLOCK(nv_rs_signal_work_lock);
 static LIST_HEAD(nv_rs_signal_work_list);
+static LIST_HEAD(nv_rs_signal_retry_ctxs);
 static void nv_rs_semsurf_signal_drain_fn(struct work_struct *work);
+static void nv_rs_semsurf_ctx_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_semsurf_signal_dwork, nv_rs_semsurf_signal_drain_fn);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_fbdev_vmap_wq);
 
@@ -3511,6 +3516,53 @@ static void nv_rs_semsurf_queue_signal_wcb(struct nv_rs_semsurf_wait_cb *wcb)
 	spin_unlock_irqrestore(&nv_rs_signal_work_lock, flags);
 }
 
+static void nv_rs_semsurf_schedule_ctx_retry_locked(struct nv_rs_gem_object *ctx_gem,
+						    unsigned int delay_us)
+{
+	unsigned long flags;
+	unsigned long delay_jiffies = usecs_to_jiffies(delay_us);
+	bool put_ref = false;
+
+	if (delay_jiffies == 0)
+		delay_jiffies = 1;
+	spin_lock_irqsave(&nv_rs_signal_work_lock, flags);
+	if (!READ_ONCE(nv_rs_drm_exiting) &&
+	    !READ_ONCE(ctx_gem->fence_ctx_closing) &&
+	    !ctx_gem->fence_signal_retry_armed) {
+		drm_gem_object_get(&ctx_gem->base);
+		ctx_gem->fence_signal_retry_armed = true;
+		list_add_tail(&ctx_gem->fence_retry_link, &nv_rs_signal_retry_ctxs);
+		if (!queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ,
+					&ctx_gem->fence_signal_retry_dwork,
+					delay_jiffies)) {
+			list_del_init(&ctx_gem->fence_retry_link);
+			ctx_gem->fence_signal_retry_armed = false;
+			put_ref = true;
+		}
+	}
+	spin_unlock_irqrestore(&nv_rs_signal_work_lock, flags);
+	if (put_ref)
+		drm_gem_object_put(&ctx_gem->base);
+}
+
+static void nv_rs_semsurf_cancel_ctx_retry_dwork(struct nv_rs_gem_object *ctx_gem)
+{
+	unsigned long flags;
+	bool drop_ref = false;
+
+	if (cancel_delayed_work_sync(&ctx_gem->fence_signal_retry_dwork)) {
+		spin_lock_irqsave(&nv_rs_signal_work_lock, flags);
+		if (ctx_gem->fence_signal_retry_armed) {
+			list_del_init(&ctx_gem->fence_retry_link);
+			ctx_gem->fence_signal_retry_armed = false;
+			drop_ref = true;
+		}
+		spin_unlock_irqrestore(&nv_rs_signal_work_lock, flags);
+		if (drop_ref)
+			drm_gem_object_put(&ctx_gem->base);
+	}
+}
+
 static void nv_rs_drain_semsurf_signal_work_for_ctx(struct nv_rs_gem_object *ctx_gem)
 {
 	for (;;) {
@@ -3529,6 +3581,30 @@ static void nv_rs_drain_semsurf_signal_work_for_ctx(struct nv_rs_gem_object *ctx
 		spin_unlock_irqrestore(&nv_rs_signal_work_lock, flags);
 		if (!pending)
 			break;
+	}
+
+	if (ctx_gem) {
+		if (ctx_gem->kind == NV_RS_GEM_FENCE_CTX)
+			nv_rs_semsurf_cancel_ctx_retry_dwork(ctx_gem);
+		return;
+	}
+
+	for (;;) {
+		struct nv_rs_gem_object *retry_ctx = NULL;
+		unsigned long flags;
+
+		spin_lock_irqsave(&nv_rs_signal_work_lock, flags);
+		if (!list_empty(&nv_rs_signal_retry_ctxs)) {
+			retry_ctx = list_first_entry(&nv_rs_signal_retry_ctxs,
+						     struct nv_rs_gem_object,
+						     fence_retry_link);
+			drm_gem_object_get(&retry_ctx->base);
+		}
+		spin_unlock_irqrestore(&nv_rs_signal_work_lock, flags);
+		if (!retry_ctx)
+			break;
+		nv_rs_semsurf_cancel_ctx_retry_dwork(retry_ctx);
+		drm_gem_object_put(&retry_ctx->base);
 	}
 }
 
@@ -3605,16 +3681,18 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 					    wcb->post_wait_value, 0, rc);
 			if (rc == -ENOMEM || rc == -EAGAIN) {
 				/* Keep the list ref until registration succeeds or last
-				 * close drains it. Back off outside the signal mutex. */
+				 * close drains it. Retry on this context's own delayed
+				 * work so backoff never delays other contexts. */
 				unsigned int delay = READ_ONCE(wcb->retry_us);
+				unsigned int next_delay = !delay ? 1000U
+							: (delay < 8000U ? delay * 2 : 16000U);
 
 				spin_lock_irqsave(&ctx_gem->fence_signal_lock, flags);
 				if (!ctx_gem->fence_ctx_closing && !nv_rs_drm_exiting &&
 				    ctx_gem->fence_ctx_gen == wcb->ctx_gen) {
-					if (delay < 16000)
-						WRITE_ONCE(wcb->retry_us, delay ? delay * 2 : 1000);
+					WRITE_ONCE(wcb->retry_us, next_delay);
 					list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
-					nv_rs_semsurf_queue_signal_wcb(wcb);
+					nv_rs_semsurf_schedule_ctx_retry_locked(ctx_gem, next_delay);
 					spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
 					return;
 				}
@@ -3627,6 +3705,25 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 		}
 		nv_rs_semsurf_put_wcb(wcb);
 	}
+}
+
+static void nv_rs_semsurf_ctx_retry_fn(struct work_struct *work)
+{
+	struct nv_rs_gem_object *ctx_gem =
+		container_of(to_delayed_work(work), struct nv_rs_gem_object,
+			     fence_signal_retry_dwork);
+	unsigned long flags;
+
+	spin_lock_irqsave(&nv_rs_signal_work_lock, flags);
+	if (!list_empty(&ctx_gem->fence_retry_link))
+		list_del_init(&ctx_gem->fence_retry_link);
+	ctx_gem->fence_signal_retry_armed = false;
+	spin_unlock_irqrestore(&nv_rs_signal_work_lock, flags);
+
+	mutex_lock(&ctx_gem->fence_signal_mutex);
+	nv_rs_semsurf_drain_pending(ctx_gem);
+	mutex_unlock(&ctx_gem->fence_signal_mutex);
+	drm_gem_object_put(&ctx_gem->base);
 }
 
 static void nv_rs_semsurf_signal_drain_fn(struct work_struct *work)
@@ -3643,11 +3740,8 @@ static void nv_rs_semsurf_signal_drain_fn(struct work_struct *work)
 
 	list_for_each_entry_safe(wcb, tmp, &batch, signal_work_link) {
 		struct nv_rs_gem_object *ctx_gem = wcb->ctx_gem;
-		unsigned int delay = READ_ONCE(wcb->retry_us);
 
 		list_del_init(&wcb->signal_work_link);
-		if (delay && !READ_ONCE(ctx_gem->fence_ctx_closing))
-			usleep_range(delay, delay + 500);
 		mutex_lock(&ctx_gem->fence_signal_mutex);
 		nv_rs_semsurf_drain_pending(ctx_gem);
 		mutex_unlock(&ctx_gem->fence_signal_mutex);
@@ -4514,6 +4608,9 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	nv_gem->fence_sem_index = p->index;
 	spin_lock_init(&nv_gem->fence_signal_lock);
 	INIT_LIST_HEAD(&nv_gem->fence_signal_list);
+	INIT_DELAYED_WORK(&nv_gem->fence_signal_retry_dwork, nv_rs_semsurf_ctx_retry_fn);
+	INIT_LIST_HEAD(&nv_gem->fence_retry_link);
+	nv_gem->fence_signal_retry_armed = false;
 	mutex_init(&nv_gem->fence_signal_mutex);
 	mutex_init(&nv_gem->fence_ctx_lifecycle_lock);
 	atomic_set(&nv_gem->fence_signal_err, 0);
@@ -4626,6 +4723,9 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 	nv_gem->fence_sem_index = p->index;
 	spin_lock_init(&nv_gem->fence_signal_lock);
 	INIT_LIST_HEAD(&nv_gem->fence_signal_list);
+	INIT_DELAYED_WORK(&nv_gem->fence_signal_retry_dwork, nv_rs_semsurf_ctx_retry_fn);
+	INIT_LIST_HEAD(&nv_gem->fence_retry_link);
+	nv_gem->fence_signal_retry_armed = false;
 	mutex_init(&nv_gem->fence_signal_mutex);
 	mutex_init(&nv_gem->fence_ctx_lifecycle_lock);
 	atomic_set(&nv_gem->fence_signal_err, 0);

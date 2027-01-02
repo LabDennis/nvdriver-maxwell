@@ -8147,10 +8147,6 @@ static int __init nv_rs_drm_init(void)
 	if (ret)
 		return ret;
 
-#ifdef KBUILD_MODNAME
-	nv_rs_fence_wq = NV_RS_SYSTEM_PERCPU_WQ;
-	nv_rs_gem_zap_wq = NV_RS_SYSTEM_PERCPU_WQ;
-#else
 	nv_rs_fence_wq = alloc_workqueue("nv_rs_drm_fence", WQ_UNBOUND, 0);
 	if (!nv_rs_fence_wq)
 		return -ENOMEM;
@@ -8161,7 +8157,6 @@ static int __init nv_rs_drm_init(void)
 		nv_rs_fence_wq = NULL;
 		return -ENOMEM;
 	}
-#endif
 
 	if (!compat_drm_name)
 		nv_rs_drm_driver.name = "nvidia-rs-drm";
@@ -8198,10 +8193,13 @@ static int __init nv_rs_drm_init(void)
 			zap_wq = nv_rs_gem_zap_wq;
 			nv_rs_gem_zap_wq = NULL;
 			spin_unlock_irqrestore(&nv_rs_gem_zap_lock, flags);
-			if (zap_wq)
+			if (zap_wq) {
 				flush_workqueue(zap_wq);
+				destroy_workqueue(zap_wq);
+			}
 			if (nv_rs_fence_wq) {
 				flush_workqueue(nv_rs_fence_wq);
+				destroy_workqueue(nv_rs_fence_wq);
 				nv_rs_fence_wq = NULL;
 			}
 			return ret;
@@ -8268,6 +8266,7 @@ static void __exit nv_rs_drm_exit(void)
 	flush_delayed_work(&nv_rs_vidmem_put_work);
 	if (nv_rs_fence_wq) {
 		flush_workqueue(nv_rs_fence_wq);
+		destroy_workqueue(nv_rs_fence_wq);
 		nv_rs_fence_wq = NULL;
 	}
 	{
@@ -8278,8 +8277,10 @@ static void __exit nv_rs_drm_exit(void)
 		zap_wq = nv_rs_gem_zap_wq;
 		nv_rs_gem_zap_wq = NULL;
 		spin_unlock_irqrestore(&nv_rs_gem_zap_lock, flags);
-		if (zap_wq)
+		if (zap_wq) {
 			flush_workqueue(zap_wq);
+			destroy_workqueue(zap_wq);
+		}
 	}
 #ifdef NV_RS_GPL_RCU
 	rcu_barrier();

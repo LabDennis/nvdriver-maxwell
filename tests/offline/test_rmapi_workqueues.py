@@ -312,6 +312,18 @@ class SystemWqFlushGuardTests(unittest.TestCase):
         for rel, text in (("kernel-open/nvidia/rmapi_node.c", rmapi), ("kernel-open/nvidia-drm/nvidia_rs_drm.c", drm)):
             for forbidden in ("flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ)", "flush_workqueue(system_wq)"):
                 self.assertNotIn(forbidden, text, f"{rel} still calls {forbidden}")
+        # Follow aliases of the system queue (nv_rs_fence_wq = NV_RS_SYSTEM_PERCPU_WQ, local copies of it) and forbid flushing them.
+        aliases = set(re.findall(r"\b(\w+)\s*=\s*(?:NV_RS_SYSTEM_PERCPU_WQ|system_wq)\s*;", drm))
+        grew = True
+        while grew:
+            grew = False
+            for dst, src in re.findall(r"\b(\w+)\s*=\s*(\w+)\s*;", drm):
+                if src in aliases and dst not in aliases:
+                    aliases.add(dst)
+                    grew = True
+        for name in sorted(aliases):
+            self.assertNotRegex(drm, rf"flush_workqueue\(\s*{name}\s*\)",
+                                f"nvidia_rs_drm.c flushes {name}, which aliases the system queue")
         self.assertNotIn("flush_workqueue(", rmapi, "rmapi_node.c must not call flush_workqueue() on any queue alias")
         self.assertNotIn("nv_rs_ext_release_wq", rmapi, "rmapi_node.c must not retain nv_rs_ext_release_wq alias")
 

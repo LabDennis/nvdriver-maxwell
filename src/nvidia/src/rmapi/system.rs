@@ -2191,4 +2191,49 @@ mod tests {
         table.sli_over_pcie = false;
         assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x6500));
     }
+
+    /// SD-5181 still applies to both direct-BAR1 opt-ins: GPUs below two different Broadwell-EP root ports
+    /// (8086:6f04, on stock's cross-root P2P erratum list) are refused, below one root port they are not.
+    #[test]
+    fn direct_bar1_opt_ins_keep_the_cross_root_port_erratum() {
+        let root = |bdf: u32| PciePort {
+            vendor: 0x8086,
+            device: 0x6f04,
+            bdf,
+        };
+        let mut table = GpuTable::new();
+        for (bus, minor) in [(0x04u8, 0u32), (0x82, 1), (0x05, 2)] {
+            let mut gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                opens: 0,
+            };
+            gpu.card.pci_info.device_id = 0x13ba;
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        table.set_pcie_root_port(0x0400, root(0x0000_0010));
+        table.set_pcie_root_port(0x8200, root(0x0080_0010));
+        table.set_pcie_root_port(0x0500, root(0x0000_0010));
+
+        for (force_p2p, sli_over_pcie) in [
+            (crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK, false),
+            (0, true),
+        ] {
+            table.force_p2p = force_p2p;
+            table.sli_over_pcie = sli_over_pcie;
+            assert!(
+                SystemView::pcie_p2p_status(&table, 0x0400, 0x8200)
+                    == PcieP2pStatus::RootPortErratum
+            );
+            assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x8200));
+            assert!(!table.pcie_direct_bar1_allowed_pair(0x8200, 0x0400));
+            assert!(!SystemView::pcie_p2p_allowed(&table, 0x0400, 0x8200));
+            // Same root port: not the erratum path.
+            assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x0500));
+            assert!(SystemView::pcie_p2p_allowed(&table, 0x0400, 0x0500));
+        }
+    }
 }

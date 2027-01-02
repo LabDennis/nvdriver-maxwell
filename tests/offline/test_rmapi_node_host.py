@@ -1830,14 +1830,26 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.active_workqueues--;
         drain_pending_works();
     }
+    static bool is_work_pending(struct work_struct *work) {
+        if (!work) return false;
+        for (int i = 0; i < g_pending_work_count; i++)
+            if (g_pending_works[i] == work) return true;
+        return false;
+    }
+    static bool is_dwork_work_pending(struct work_struct *work) {
+        if (!work) return false;
+        for (int i = 0; i < g_pending_dwork_count; i++)
+            if (&g_pending_dworks[i]->work == work) return true;
+        return false;
+    }
     bool queue_work(struct workqueue_struct *wq, struct work_struct *work) {
         (void)wq;
         M.last_queued_work = work;
         if (!work || !work->func)
             return false;
+        if (is_work_pending(work) || is_dwork_work_pending(work))
+            return false;
         if (!M.run_work_inline || M.active_spinlocks > 0 || M.active_mutex_locks > 0) {
-            for (int i = 0; i < g_pending_work_count; i++)
-                if (g_pending_works[i] == work) return false;
             assert(g_pending_work_count < 32);
             g_pending_works[g_pending_work_count++] = work;
             return true;
@@ -1847,26 +1859,31 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return true;
     }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
-        if (delay == 0 && dwork) {
-            M.last_delayed_work = dwork;
-            return queue_work(wq, &dwork->work);
-        }
-        (void)wq;
+        if (!dwork)
+            return false;
         M.last_delayed_work = dwork;
-        for (int i = 0; i < g_pending_dwork_count; i++)
-            if (g_pending_dworks[i] == dwork) return false;
+        if (is_work_pending(&dwork->work) || is_dwork_work_pending(&dwork->work))
+            return false;
+        if (delay == 0)
+            return queue_work(wq, &dwork->work);
+        (void)wq;
         assert(g_pending_dwork_count < 16);
         g_pending_dworks[g_pending_dwork_count++] = dwork;
         return true;
     }
     bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
+        bool was_pending = false;
         (void)wq; (void)delay;
+        if (!dwork)
+            return false;
         M.last_delayed_work = dwork;
-        for (int i = 0; i < g_pending_dwork_count; i++)
-            if (g_pending_dworks[i] == dwork) return true;
+        if (is_dwork_work_pending(&dwork->work))
+            return true;
+        if (cancel_work_sync(&dwork->work))
+            was_pending = true;
         assert(g_pending_dwork_count < 16);
         g_pending_dworks[g_pending_dwork_count++] = dwork;
-        return false;
+        return was_pending;
     }
     bool schedule_work(struct work_struct *work) { return queue_work(system_wq, work); }
     bool schedule_delayed_work(struct delayed_work *dwork, unsigned long delay) {
@@ -3715,6 +3732,9 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(queue_delayed_work(system_wq, &gpu0_dw.dwork, 1));
         assert(queue_delayed_work(system_wq, &gpu1_dw.dwork, 1));
         assert(queue_delayed_work(system_wq, &gpu0_zero_dw.dwork, 0));
+        /* Single pending bit across delay=0 and delay>0 queues in both directions. */
+        assert(!queue_delayed_work(system_wq, &gpu1_dw.dwork, 0));
+        assert(!queue_delayed_work(system_wq, &gpu0_zero_dw.dwork, 1));
         assert(mock_pending_dwork_count() == 2);
         assert(mock_pending_work_count() == 2);
 

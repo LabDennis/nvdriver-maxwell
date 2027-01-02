@@ -614,6 +614,10 @@ struct mock_state {
     int runtime_resume_begin_decision;
     int inbound_direct_bar1_peers;
     bool inbound_direct_bar1_contended;
+    bool peer_quiesce_fails;
+    int peer_quiesce_calls;
+    int peer_restart_calls;
+    u32 peer_quiesce_stopped_id;
     u32 runtime_resume_flags;
     int runtime_resume_finish_calls;
     int verify_alive_ret;
@@ -913,12 +917,21 @@ bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadlin
                                                u32 *stopped_peers, u32 *stopped_count,
                                                u32 max_peers)
 {
-    (void)gpu_id; (void)deadline; (void)stopped_peers; (void)max_peers;
-    if (stopped_count) *stopped_count = 0;
+    (void)gpu_id; (void)deadline;
+    M.peer_quiesce_calls++;
+    if (M.peer_quiesce_stopped_id && stopped_peers && stopped_count && max_peers > 0) {
+        stopped_peers[0] = M.peer_quiesce_stopped_id;
+        *stopped_count = 1;
+    } else if (stopped_count) {
+        *stopped_count = 0;
+    }
+    if (M.peer_quiesce_fails)
+        return false;
+    M.inbound_direct_bar1_peers = 0;
     return true;
 }
 void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 stopped_count)
-{ (void)stopped_peers; (void)stopped_count; }
+{ (void)stopped_peers; M.peer_restart_calls += (int)stopped_count; }
 void nv_rs_rmapi_aer_peer_restart_kick(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_aer_peer_restart_cancel(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigned long deadline)
@@ -1884,6 +1897,25 @@ static void test_runtime_pm_suspend_resume(void)
     assert(M.is_runtime_suspended);
     assert(M.registered_drv->driver.pm->runtime_resume(&pdev.dev) == 0);
     assert(!M.is_runtime_suspended);
+
+    /* System sleep quiesces inbound direct-BAR1 peers before D3hot and aborts/restarts on failure. */
+    M.inbound_direct_bar1_peers = 1;
+    M.peer_quiesce_stopped_id = 0x00000200u;
+    M.peer_quiesce_fails = true;
+    M.peer_quiesce_calls = 0;
+    M.peer_restart_calls = 0;
+    assert(pm->suspend(&pdev.dev) == -EBUSY);
+    assert(M.peer_quiesce_calls == 1);
+    assert(M.peer_restart_calls == 1);
+    assert(!M.is_suspended);
+    M.peer_quiesce_fails = false;
+    assert(pm->suspend(&pdev.dev) == 0);
+    assert(M.peer_quiesce_calls == 2);
+    assert(M.inbound_direct_bar1_peers == 0);
+    assert(M.is_suspended);
+    assert(pm->resume(&pdev.dev) == 0);
+    assert(!M.is_suspended);
+    M.peer_quiesce_stopped_id = 0;
 }
 
 int main(void)

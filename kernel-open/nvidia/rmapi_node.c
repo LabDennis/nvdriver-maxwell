@@ -12158,15 +12158,19 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
                                                  bool has_deadline, unsigned long deadline,
                                                  bool check_pm_gen, u64 expected_pm_gen,
                                                  bool check_runtime_seq, u64 expected_runtime_seq,
+                                                 bool check_node_gen, unsigned int expected_node_gen,
                                                  bool *out_matched);
 static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadline,
                                                      unsigned long deadline,
                                                      bool check_pm_gen, u64 expected_pm_gen,
                                                      bool check_runtime_seq,
-                                                     u64 expected_runtime_seq);
+                                                     u64 expected_runtime_seq,
+                                                     bool check_node_gen,
+                                                     unsigned int expected_node_gen);
 
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
+extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_rmapi_inbound_direct_bar1_peers(u32 target_gpu_id, u32 *out_gpu_ids,
                                                   u32 cap, u32 *out_count);
 extern bool nv_rs_rmapi_aer_retire_inactive_peer(u32 target_gpu_id, u32 peer_gpu_id,
@@ -12233,8 +12237,13 @@ static void nv_rs_aer_peer_restart_work_fn(struct work_struct *work)
         if (!peer_gpu_id || READ_ONCE(nv_rs_aer_peer_recovery_stopping))
             continue;
         if (rollback_seq) {
-            nv_rs_rmapi_runtime_userd_ready_seq(peer_gpu_id, rollback_seq);
-            nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(peer_gpu_id, rollback_seq);
+            /* silent-ok: unbounded rollback cannot return -EBUSY; checks node generation + seq */
+            (void)nv_rs_rmapi_runtime_userd_ready_until(peer_gpu_id, false, false, 0,
+                                                        false, 0, true, rollback_seq,
+                                                        true, gen, NULL);
+            (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(peer_gpu_id, false, 0,
+                                                            false, 0, true, rollback_seq,
+                                                            true, gen);
         }
         if (todo[slot].pending_restart) {
             struct nv_rs_rmapi_gpu_node *peer_node = NULL;
@@ -12401,10 +12410,10 @@ bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadlin
                     } else if (!retired && quiesce_seq) {
                         int urc = nv_rs_rmapi_runtime_userd_ready_until(
                             peer_gpu_id, false, true, deadline, false, 0,
-                            true, quiesce_seq, NULL);
+                            true, quiesce_seq, false, 0, NULL);
                         int drc = nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(
                             peer_gpu_id, true, deadline, false, 0,
-                            true, quiesce_seq);
+                            true, quiesce_seq, false, 0);
                         if (urc == -EBUSY || drc == -EBUSY)
                             nv_rs_aer_queue_quiesce_rollback(peer_gpu_id, quiesce_seq);
                     }
@@ -12540,7 +12549,10 @@ bool nv_rs_rmapi_gpu_is_runtime_suspended(u32 gpu_id)
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[slot];
 
         if (node->live && node->gpu_id == gpu_id && node->owner) {
-            suspended = nv_rs_gpu_pm_is_runtime_suspended(nv_rs_gpu_owner_state(node->owner));
+            void *gpu = nv_rs_gpu_owner_state(node->owner);
+
+            suspended = nv_rs_gpu_pm_is_runtime_suspended(gpu) ||
+                        nv_rs_gpu_pm_is_suspended(gpu);
             break;
         }
     }
@@ -12565,6 +12577,7 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
                                                  bool has_deadline, unsigned long deadline,
                                                  bool check_pm_gen, u64 expected_pm_gen,
                                                  bool check_runtime_seq, u64 expected_runtime_seq,
+                                                 bool check_node_gen, unsigned int expected_node_gen,
                                                  bool *out_matched)
 {
     unsigned long flags;
@@ -12582,6 +12595,8 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (!node->live || node->gpu_id != gpu_id)
+            continue;
+        if (check_node_gen && node->generation != expected_node_gen)
             continue;
         if (check_pm_gen && node->pm_bar1_gen != expected_pm_gen)
             continue;
@@ -12615,7 +12630,7 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
 {
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, verified_pm_resume, false, 0,
-                                                false, 0, false, 0, NULL);
+                                                false, 0, false, 0, false, 0, NULL);
 }
 
 void nv_rs_rmapi_runtime_userd_ready_seq(u32 gpu_id, u64 expected_seq)
@@ -12624,7 +12639,8 @@ void nv_rs_rmapi_runtime_userd_ready_seq(u32 gpu_id, u64 expected_seq)
         return;
     /* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
-                                                false, 0, true, expected_seq, NULL);
+                                                false, 0, true, expected_seq,
+                                                false, 0, NULL);
 }
 
 u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id)
@@ -12653,7 +12669,7 @@ bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen)
     /* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
                                                 true, expected_pm_gen, false, 0,
-                                                &matched);
+                                                false, 0, &matched);
     return matched;
 }
 
@@ -15117,7 +15133,9 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
                                                      unsigned long deadline,
                                                      bool check_pm_gen, u64 expected_pm_gen,
                                                      bool check_runtime_seq,
-                                                     u64 expected_runtime_seq)
+                                                     u64 expected_runtime_seq,
+                                                     bool check_node_gen,
+                                                     unsigned int expected_node_gen)
 {
     unsigned long flags;
     int i;
@@ -15130,6 +15148,7 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (node->live && node->gpu_id == gpu_id &&
+            (!check_node_gen || node->generation == expected_node_gen) &&
             (!check_pm_gen || node->pm_bar1_gen == expected_pm_gen) &&
             (!check_runtime_seq || node->runtime_bar1_seq == expected_runtime_seq) &&
             node->dyn_bar1_runtime_quiescing &&
@@ -15147,7 +15166,8 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
 /* silent-ok: unbounded (has_deadline=false) cancel_quiesce cannot return -EBUSY */
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32 gpu_id)
 {
-    (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0, false, 0);
+    (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0,
+                                                    false, 0, false, 0);
 }
 
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32 gpu_id, u64 expected_seq)
@@ -15156,7 +15176,7 @@ void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32 gpu_id, u64 expected_seq)
         return;
     /* silent-ok: unbounded (has_deadline=false) cancel_quiesce cannot return -EBUSY */
     (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0,
-                                                    true, expected_seq);
+                                                    true, expected_seq, false, 0);
 }
 
 static void nv_rs_dyn_bar1_free(struct kref *kref)
@@ -15583,12 +15603,14 @@ static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
         /* silent-ok: unbounded (has_deadline=false) USERD ready rollback cannot return -EBUSY */
         (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
                                                     true, expected_pm_gen,
-                                                    true, expected_runtime_seq, NULL);
+                                                    true, expected_runtime_seq,
+                                                    true, generation, NULL);
     if (ops & NV_RS_PM_ROLLBACK_CANCEL_QUIESCE)
         /* silent-ok: unbounded (has_deadline=false) cancel_quiesce rollback cannot return -EBUSY */
         (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0,
                                                         true, expected_pm_gen,
-                                                        true, expected_runtime_seq);
+                                                        true, expected_runtime_seq,
+                                                        true, generation);
 }
 
 static void nv_rs_bar1_lost_work_fn(struct work_struct *work)
@@ -16422,11 +16444,13 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
         if (restore_runtime) {
             if (nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, true, deadline,
                                                       true, expected_pm_gen,
-                                                      true, expected_runtime_seq, NULL) != 0)
+                                                      true, expected_runtime_seq,
+                                                      true, generation, NULL) != 0)
                 pending_ops |= NV_RS_PM_ROLLBACK_USERD_READY;
             if (nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, true, deadline,
                                                           true, expected_pm_gen,
-                                                          true, expected_runtime_seq) != 0)
+                                                          true, expected_runtime_seq,
+                                                          true, generation) != 0)
                 pending_ops |= NV_RS_PM_ROLLBACK_CANCEL_QUIESCE;
         }
     } else {
@@ -18410,6 +18434,19 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
             }
             spin_unlock_irqrestore(&nv_rs_bar1_lost_lock, lost_flags);
         }
+        {
+            unsigned long rec_flags;
+
+            spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, rec_flags);
+            if (nv_rs_aer_peer_recovery[minor].gpu_id == remove_gpu_id &&
+                nv_rs_aer_peer_recovery[minor].generation == generation) {
+                nv_rs_aer_peer_recovery[minor].pending_restart = false;
+                nv_rs_aer_peer_recovery[minor].rollback_quiesce_seq = 0;
+                nv_rs_aer_peer_recovery[minor].retries = 0;
+            }
+            spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, rec_flags);
+        }
+        flush_delayed_work(&nv_rs_aer_peer_restart_work);
         flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ);
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);

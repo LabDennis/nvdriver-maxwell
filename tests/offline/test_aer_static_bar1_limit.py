@@ -177,7 +177,7 @@ int main(void)
     assert(limit == 0);
 
     assert(nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
-                                                 false, 0, false, 0, NULL) == 0);
+                                                 false, 0, false, 0, false, 0, NULL) == 0);
     limit = 0;
     assert(nv_rs_rmapi_pdev_bar1_static_limit(&pdev, &limit));
     assert(limit == static_end);
@@ -197,7 +197,7 @@ int main(void)
     assert(nv_rs_rmapi_gpu_nodes[0].dyn_bar1_static_end == 0);
     assert(revoke_dyn_calls == 1);
     assert(nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
-                                                 false, 0, false, 0, NULL) == 0);
+                                                 false, 0, false, 0, false, 0, NULL) == 0);
     limit = 0xdeadULL;
     assert(nv_rs_rmapi_pdev_bar1_static_limit(&pdev, &limit));
     assert(limit == 0);
@@ -209,7 +209,11 @@ int main(void)
 class AerStaticBar1LimitTests(unittest.TestCase):
     def test_static_limit_preserved_on_pm_commit_and_zeroed_on_runtime_commit(self) -> None:
         src_text = "\n".join((
-            FIXTURE,
+            FIXTURE.replace(
+                "    u32 gpu_id;\n    struct pci_dev *pdev;",
+                "    u32 gpu_id;\n    unsigned int generation;\n    struct pci_dev *pdev;",
+                1,
+            ),
             extract_function("kernel-open/nvidia/rmapi_node.c", "bool", "nv_rs_rmapi_pdev_bar1_static_limit"),
             extract_function("kernel-open/nvidia/rmapi_node.c", "static bool", "nv_rs_mutex_lock_pair"),
             extract_function("kernel-open/nvidia/rmapi_node.c", "static int", "nv_rs_rmapi_commit_bar1_with_op_until"),

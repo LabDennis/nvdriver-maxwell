@@ -324,6 +324,8 @@ class SystemWqFlushGuardTests(unittest.TestCase):
         for name in sorted(aliases):
             self.assertNotRegex(drm, rf"flush_workqueue\(\s*{name}\s*\)",
                                 f"nvidia_rs_drm.c flushes {name}, which aliases the system queue")
+        for forbidden in ("alloc_workqueue(", "destroy_workqueue(", "flush_workqueue(", "flush_work("):
+            self.assertNotIn(forbidden, drm, f"nvidia_rs_drm.c must not call {forbidden}")
         self.assertNotIn("flush_workqueue(", rmapi, "rmapi_node.c must not call flush_workqueue() on any queue alias")
         self.assertNotIn("nv_rs_ext_release_wq", rmapi, "rmapi_node.c must not retain nv_rs_ext_release_wq alias")
 

@@ -308,7 +308,10 @@ MOCK_HEADERS: dict[str, str] = {
         static inline void complete_all(struct completion *c) { c->done = 1; }
         static inline bool completion_done(struct completion *c) { return c->done != 0; }
         static inline void wait_for_completion(struct completion *c) { assert(c->done != 0); }
+        void mock_pump_zero_delay_dworks(void);
         static inline unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t) {
+            if (!c->done)
+                mock_pump_zero_delay_dworks();
             return c->done ? (t ? t : 1UL) : 0UL;
         }
         static inline long wait_for_completion_interruptible_timeout(struct completion *c, unsigned long t) {
@@ -1170,6 +1173,7 @@ MOCK_HEADERS: dict[str, str] = {
         int mock_pending_work_count(void);
         int mock_pending_dwork_count(void);
         void mock_run_delayed_work(struct delayed_work *dwork);
+        void mock_pump_zero_delay_dworks(void);
 
         /* Kernel & DRM mock declarations */
         int mock_drm_fbdev_probe(struct drm_fb_helper *fbh, void *sizes);
@@ -1513,6 +1517,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     static struct work_struct *g_pending_works[32];
     static int g_pending_work_count = 0;
     static struct delayed_work *g_pending_dworks[16];
+    static unsigned long g_pending_dwork_delays[16];
     static int g_pending_dwork_count = 0;
 
     static const char *stub_drv_name(struct dma_fence *f) { (void)f; return "stub"; }
@@ -1696,22 +1701,39 @@ MOCK_SUPPORT_C = textwrap.dedent(
         drain_pending_works();
         return true;
     }
-    static bool pending_dwork_add(struct delayed_work *dwork) {
+    static bool pending_dwork_add(struct delayed_work *dwork, unsigned long delay) {
         if (!dwork) return false;
         if (is_dwork_work_pending(&dwork->work) || is_work_pending(&dwork->work))
             return true;
         assert(g_pending_dwork_count < 16);
-        g_pending_dworks[g_pending_dwork_count++] = dwork;
+        g_pending_dworks[g_pending_dwork_count] = dwork;
+        g_pending_dwork_delays[g_pending_dwork_count] = delay;
+        g_pending_dwork_count++;
         return false;
     }
     static bool pending_dwork_remove(struct delayed_work *dwork) {
         for (int i = 0; i < g_pending_dwork_count; i++) {
             if (g_pending_dworks[i] == dwork) {
                 g_pending_dworks[i] = g_pending_dworks[--g_pending_dwork_count];
+                g_pending_dwork_delays[i] = g_pending_dwork_delays[g_pending_dwork_count];
                 return true;
             }
         }
         return false;
+    }
+    void mock_pump_zero_delay_dworks(void) {
+        for (int guard = 0; guard < 64; guard++) {
+            struct delayed_work *run = NULL;
+            for (int i = 0; i < g_pending_dwork_count; i++) {
+                if (g_pending_dwork_delays[i] == 0) {
+                    run = g_pending_dworks[i];
+                    break;
+                }
+            }
+            if (!run)
+                break;
+            mock_run_delayed_work(run);
+        }
     }
     void mock_run_delayed_work(struct delayed_work *dwork) {
         assert(dwork != NULL && dwork->work.func != NULL);
@@ -1723,8 +1745,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         dwork->work.func(&dwork->work);
     }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
-        (void)wq; (void)delay;
-        bool was_pending = pending_dwork_add(dwork);
+        (void)wq;
+        bool was_pending = pending_dwork_add(dwork, delay);
         M.last_delayed_work = dwork;
         return !was_pending;
     }
@@ -3389,6 +3411,7 @@ TEST_HARNESS_C = textwrap.dedent(
         };
         assert(find_ioctl(drv, 0x16)(dev, &fwp, &fp) == 0);
         assert(dma_fence_signal(in_fence) == 0);
+        mock_pump_zero_delay_dworks();
         assert(M.semsurf_advance_calls >= 1 && M.last_semsurf_signaled_val == 21);
         M.sync_fds[20] = NULL;
         dma_fence_put(in_fence);

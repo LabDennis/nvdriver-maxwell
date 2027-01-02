@@ -3690,10 +3690,12 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 	list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
 	nv_rs_semsurf_queue_signal_wcb(wcb);
 	complete_all(&wcb->handoff_done);
+	/* Release callback ownership ref while fence_signal_lock is held: the node and
+	 * signal_work_link refs taken above keep this put non-final, so the final
+	 * GEM/wcb cleanup never runs here in IRQ context. */
+	nv_rs_semsurf_put_wcb(wcb);
 	spin_unlock(&ctx_gem->fence_signal_lock);
 	spin_unlock_irqrestore(&nv_rs_pending_waits_lock, flags);
-	/* Release callback ownership ref now that signal_work_link (and node) hold refs. */
-	nv_rs_semsurf_put_wcb(wcb);
 }
 
 /* =========================================================================

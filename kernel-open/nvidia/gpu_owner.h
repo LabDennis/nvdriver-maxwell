@@ -154,6 +154,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out_stopped);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
+bool nv_rs_gpu_owner_runtime_stop_bounded_status(struct nv_rs_gpu_owner *owner,
+                                                 unsigned int timeout_ms, bool *out_stop_posted);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
 const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner);

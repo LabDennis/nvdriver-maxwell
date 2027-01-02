@@ -612,6 +612,8 @@ struct mock_state {
     bool diagnostic_only;
     int runtime_suspend_decision;
     int runtime_resume_begin_decision;
+    int inbound_direct_bar1_peers;
+    bool inbound_direct_bar1_contended;
     u32 runtime_resume_flags;
     int runtime_resume_finish_calls;
     int verify_alive_ret;
@@ -895,6 +897,28 @@ void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void
 bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
 bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsigned int timeout_ms)
 { (void)pci; (void)gpu_id; (void)timeout_ms; return false; }
+bool nv_rs_rmapi_inbound_direct_bar1_peers(u32 target_gpu_id, u32 *out_gpu_ids,
+                                           u32 cap, u32 *out_count)
+{
+    (void)target_gpu_id;
+    if (M.inbound_direct_bar1_contended)
+        return false;
+    if (out_count)
+        *out_count = (u32)M.inbound_direct_bar1_peers;
+    if (out_gpu_ids && cap > 0 && M.inbound_direct_bar1_peers > 0)
+        out_gpu_ids[0] = 0x00000200u;
+    return true;
+}
+bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadline,
+                                               u32 *stopped_peers, u32 *stopped_count,
+                                               u32 max_peers)
+{
+    (void)gpu_id; (void)deadline; (void)stopped_peers; (void)max_peers;
+    if (stopped_count) *stopped_count = 0;
+    return true;
+}
+void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 stopped_count)
+{ (void)stopped_peers; (void)stopped_count; }
 bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigned long deadline)
 {
     (void)pci; (void)revoke_dma; (void)deadline;
@@ -1843,6 +1867,21 @@ static void test_runtime_pm_suspend_resume(void)
     assert(M.modeset_resume_calls == 1);
     assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
+
+    /* Active inbound direct-BAR1 peer or RM lock contention blocks runtime PM suspend. */
+    M.runtime_suspend_decision = 1;
+    M.inbound_direct_bar1_peers = 1;
+    assert(M.registered_drv->driver.pm->runtime_suspend(&pdev.dev) == -EBUSY);
+    assert(!M.is_runtime_suspended);
+    M.inbound_direct_bar1_peers = 0;
+    M.inbound_direct_bar1_contended = true;
+    assert(M.registered_drv->driver.pm->runtime_suspend(&pdev.dev) == -EBUSY);
+    assert(!M.is_runtime_suspended);
+    M.inbound_direct_bar1_contended = false;
+    assert(M.registered_drv->driver.pm->runtime_suspend(&pdev.dev) == 0);
+    assert(M.is_runtime_suspended);
+    assert(M.registered_drv->driver.pm->runtime_resume(&pdev.dev) == 0);
+    assert(!M.is_runtime_suspended);
 }
 
 int main(void)

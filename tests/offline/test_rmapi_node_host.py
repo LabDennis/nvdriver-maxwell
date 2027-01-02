@@ -96,6 +96,10 @@ MOCK_HEADERS: dict[str, str] = {
         #define BIT_ULL(nr) (1ULL << (nr))
         #define U8_MAX  ((u8)~0U)
         #define U16_MAX ((u16)~0U)
+        #ifndef PCI_COMMAND
+        #define PCI_COMMAND 0x04
+        #define PCI_COMMAND_MASTER 0x04
+        #endif
         #define U32_MAX ((u32)~0U)
         #define U64_MAX ((u64)~0ULL)
         #define S32_MAX ((s32)0x7fffffff)
@@ -1166,6 +1170,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define jiffies (M.jiffies_val)
 
         static inline unsigned long msecs_to_jiffies(unsigned int m) { return m; }
+        static inline unsigned int jiffies_to_msecs(unsigned long j) { return (unsigned int)j; }
         static inline bool time_after(unsigned long a, unsigned long b) { return (long)(b - a) < 0; }
         static inline bool time_before(unsigned long a, unsigned long b) { return time_after(b, a); }
         static inline bool time_after_eq(unsigned long a, unsigned long b) { return (long)(a - b) >= 0; }
@@ -1310,6 +1315,7 @@ MOCK_HEADERS: dict[str, str] = {
         int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val);
         int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val);
         int pci_read_config_word(const struct pci_dev *dev, int where, u16 *val);
+        static inline void pci_clear_master(struct pci_dev *dev) { (void)dev; }
         int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val);
         int dma_set_mask_and_coherent(struct device *dev, u64 mask);
         u64 dma_get_mask(struct device *dev);
@@ -2346,6 +2352,19 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { if (o) o->starts++; return 0; }
     int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { if (o) o->stops++; return 0; }
     int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *o, bool *s) { if (s) *s = false; return nv_rs_gpu_owner_runtime_stop(o); }
+    bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *o) { (void)o; return false; }
+    bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned int timeout_ms) { (void)o; (void)timeout_ms; return true; }
+    bool nv_rs_gpu_owner_runtime_stop_bounded_status(struct nv_rs_gpu_owner *o, unsigned int timeout_ms, bool *out_stop_posted)
+    { (void)o; (void)timeout_ms; if (out_stop_posted) *out_stop_posted = true; return true; }
+    void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
+    int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
+    bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
+    void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void)pci; (void)blocked; }
+    void *nv_rs_pci_pdev(struct nv_rs_pci *pci) { (void)pci; return NULL; }
+    bool nv_rs_rmapi_inbound_direct_bar1_peers(u32 target_gpu_id, u32 *out_gpu_ids, u32 cap, u32 *out_count)
+    { (void)target_gpu_id; (void)out_gpu_ids; (void)cap; if (out_count) *out_count = 0; return true; }
+    bool nv_rs_rmapi_aer_retire_inactive_peer(u32 target_gpu_id, u32 peer_gpu_id, unsigned int timeout_ms, bool peer_post_reset)
+    { (void)target_gpu_id; (void)peer_gpu_id; (void)timeout_ms; (void)peer_post_reset; return true; }
     int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
                                         struct nv_rs_client_vram_snapshot *out) {
         (void)owner;
@@ -2851,6 +2870,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_rmapi_set_force_p2p(void *n, u32 m) { (void)n; (void)m; return 0; }
     int nv_rs_rmapi_set_v100_cilp(void *n, u32 e) { (void)n; (void)e; return 0; }
     int nv_rs_rmapi_set_v100_bar1_p2p(void *n, u32 e) { (void)n; (void)e; return 0; }
+    int nv_rs_rmapi_set_sli_over_pcie(void *n, bool e) { (void)n; (void)e; return 0; }
     u32 nv_rs_v100_cilp(void) { return 0; }
     bool nv_rs_rmapi_set_gsp_abi(u32 v) { (void)v; return true; }
     void nv_rs_rmapi_set_strict_version_check(bool s) { (void)s; }

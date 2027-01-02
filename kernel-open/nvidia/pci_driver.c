@@ -1665,9 +1665,28 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
 
     gpu = nv_rs_gpu_owner_state(owner);
     gpu_id = nv_rs_pdev_gpu_id(pdev);
+    {
+        u32 peer_ids[1];
+        u32 n_peers = 0;
+
+        if (!nv_rs_rmapi_inbound_direct_bar1_peers(gpu_id, peer_ids, 1, &n_peers) ||
+            n_peers > 0) {
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+            return -EBUSY;
+        }
+    }
     decision = nv_rs_gpu_pm_runtime_suspend(gpu, nv_rs_gpu_owner_runtime_active(owner),
                                             nv_rs_gpu_owner_runtime_pm_parked(owner));
     if (decision == 1) {
+        u32 peer_ids[1];
+        u32 n_peers = 0;
+
+        if (!nv_rs_rmapi_inbound_direct_bar1_peers(gpu_id, peer_ids, 1, &n_peers) ||
+            n_peers > 0) {
+            nv_rs_gpu_pm_runtime_resume_finish(gpu);
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+            return -EBUSY;
+        }
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             error = nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
             if (error) {
@@ -2115,9 +2134,29 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     }
 
     if (was_frozen) {
-        if (!nv_rs_aer_bus_master_disabled(pdev) ||
-            !nv_rs_rmapi_aer_finish_retirement(lease, gpu_id, timeout_ms) ||
-            !nv_rs_aer_bus_master_disabled(pdev)) {
+        u32 stopped_peers[32];
+        u32 stopped_peer_count = 0;
+        bool peers_quiesced;
+        bool retired = false;
+
+        if (!nv_rs_aer_bus_master_disabled(pdev)) {
+            dev_err(&pdev->dev,
+                    "nvidia_rs: AER slot_reset could not complete frozen engine retirement with Bus Master disabled (gpu_id=0x%08x)\n",
+                    gpu_id);
+            goto err_disable;
+        }
+        peers_quiesced = nv_rs_rmapi_aer_quiesce_direct_bar1_peers(
+            gpu_id, deadline, stopped_peers, &stopped_peer_count, ARRAY_SIZE(stopped_peers));
+        if (peers_quiesced) {
+            unsigned long now = jiffies;
+            unsigned int rem_ms = time_before(now, deadline)
+                                      ? jiffies_to_msecs(deadline - now)
+                                      : 0;
+            retired = nv_rs_rmapi_aer_finish_retirement(lease, gpu_id, rem_ms);
+        }
+        if (stopped_peer_count > 0)
+            nv_rs_rmapi_aer_restart_direct_bar1_peers(stopped_peers, stopped_peer_count);
+        if (!peers_quiesced || !retired || !nv_rs_aer_bus_master_disabled(pdev)) {
             dev_err(&pdev->dev,
                     "nvidia_rs: AER slot_reset could not complete frozen engine retirement with Bus Master disabled (gpu_id=0x%08x)\n",
                     gpu_id);

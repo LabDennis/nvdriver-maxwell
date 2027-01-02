@@ -9,6 +9,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def call_pattern(api, arg=None):
+    """A C call of api, with optional whitespace before "(" and around a single argument."""
+    if arg is None:
+        return rf"\b{api}\s*\("
+    return rf"\b{api}\s*\(\s*{arg}\s*\)"
+
+
 def function(file, name):
     source = (ROOT / "kernel-open/nvidia" / file).read_text()
     return re.search(rf"(?m)^(?:static )?(?:void|int) {name}\([^;]*?\)\n\{{[\s\S]*?\n\}}", source).group()
@@ -310,8 +317,9 @@ class SystemWqFlushGuardTests(unittest.TestCase):
         rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
         drm = (ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text()
         for rel, text in (("kernel-open/nvidia/rmapi_node.c", rmapi), ("kernel-open/nvidia-drm/nvidia_rs_drm.c", drm)):
-            for forbidden in ("flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ)", "flush_workqueue(system_wq)"):
-                self.assertNotIn(forbidden, text, f"{rel} still calls {forbidden}")
+            for queue in ("NV_RS_SYSTEM_PERCPU_WQ", "system_wq"):
+                self.assertNotRegex(text, call_pattern("flush_workqueue", queue),
+                                    f"{rel} still calls flush_workqueue({queue})")
         # Follow aliases of the system queue (nv_rs_fence_wq = NV_RS_SYSTEM_PERCPU_WQ, local copies of it) and forbid flushing them.
         aliases = set(re.findall(r"\b(\w+)\s*=\s*(?:NV_RS_SYSTEM_PERCPU_WQ|system_wq)\s*;", drm))
         grew = True
@@ -322,12 +330,24 @@ class SystemWqFlushGuardTests(unittest.TestCase):
                     aliases.add(dst)
                     grew = True
         for name in sorted(aliases):
-            self.assertNotRegex(drm, rf"flush_workqueue\(\s*{name}\s*\)",
+            self.assertNotRegex(drm, call_pattern("flush_workqueue", name),
                                 f"nvidia_rs_drm.c flushes {name}, which aliases the system queue")
-        for forbidden in ("alloc_workqueue(", "destroy_workqueue(", "flush_workqueue(", "flush_work("):
-            self.assertNotIn(forbidden, drm, f"nvidia_rs_drm.c must not call {forbidden}")
-        self.assertNotIn("flush_workqueue(", rmapi, "rmapi_node.c must not call flush_workqueue() on any queue alias")
+        # Optional whitespace before "(" is the same C call ("alloc_workqueue (" too).
+        for forbidden in ("alloc_workqueue", "destroy_workqueue", "flush_workqueue", "flush_work"):
+            self.assertNotRegex(drm, call_pattern(forbidden), f"nvidia_rs_drm.c must not call {forbidden}()")
+        self.assertNotRegex(rmapi, call_pattern("flush_workqueue"),
+                            "rmapi_node.c must not call flush_workqueue() on any queue alias")
         self.assertNotIn("nv_rs_ext_release_wq", rmapi, "rmapi_node.c must not retain nv_rs_ext_release_wq alias")
+
+    def test_call_pattern_matches_spaced_calls(self) -> None:
+        for call in ('alloc_workqueue("x", 0, 0)', 'alloc_workqueue ("x", 0, 0)', "alloc_workqueue\n\t(0)"):
+            self.assertRegex(call, call_pattern("alloc_workqueue"))
+        for call in ("flush_workqueue(system_wq)", "flush_workqueue ( system_wq )"):
+            self.assertRegex(call, call_pattern("flush_workqueue", "system_wq"))
+        # flush_delayed_work() and flush_workqueue() are not flush_work(); a longer name is not the alias.
+        for call in ("flush_delayed_work(&w)", "flush_workqueue(q)"):
+            self.assertNotRegex(call, call_pattern("flush_work"))
+        self.assertNotRegex("flush_workqueue(system_wq_other)", call_pattern("flush_workqueue", "system_wq"))
 
     def test_ext_release_list_drain(self) -> None:
         rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
